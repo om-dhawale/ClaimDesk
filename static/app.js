@@ -162,7 +162,6 @@
 
   function closeModal(id) {
     $(id).classList.add("hidden");
-    if (id === "customer-claim-modal") stopSpeaking();
   }
 
   let activeAudio = null;
@@ -181,8 +180,6 @@
       URL.revokeObjectURL(activeAudioUrl);
       activeAudioUrl = null;
     }
-    const lbl = $("cust-listen-label");
-    if (lbl) lbl.textContent = "Listen";
     const stopBtn = $("assistant-stop-btn");
     if (stopBtn) stopBtn.classList.add("hidden");
   }
@@ -1444,25 +1441,6 @@
     if (e.key === "Escape") {
       document.querySelectorAll(".modal-backdrop").forEach((m) => closeModal(m.id));
     }
-  });
-
-  $("cust-listen-btn").addEventListener("click", () => {
-    if (!state.activeCustomerClaim) return;
-    if (activeAudio) {
-      stopSpeaking();
-      return;
-    }
-    showError("cust-detail-error", "");
-    const text = buildSpokenClaimSummary(state.activeCustomerClaim);
-    playTtsAudio(text, {
-      onLoading: () => {
-        $("cust-listen-label").textContent = "Loading...";
-      },
-      onPlay: () => {
-        $("cust-listen-label").textContent = "Stop";
-      },
-      onError: (msg) => showError("cust-detail-error", msg),
-    });
   });
 
   // Adjuster Voice-to-Note (MediaRecorder -> Gemini audio transcription)
