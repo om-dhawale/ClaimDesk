@@ -116,6 +116,7 @@ class DocumentExtractor:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client = None
+        self._tts_client = None
 
     @property
     def configured(self) -> bool:
@@ -310,17 +311,23 @@ class DocumentExtractor:
         )
         return reply
 
-    def _synthesize_speech_sync(self, text: str) -> bytes:
-        from google import genai
-        from google.genai import types
-
+    def _get_tts_client(self):
         if not self.configured:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
+        if self._tts_client is None:
+            from google import genai
+            from google.genai import types
 
-        tts_client = genai.Client(
-            api_key=self.settings.gemini_api_key.strip(),
-            http_options=types.HttpOptions(api_version="v1beta"),
-        )
+            self._tts_client = genai.Client(
+                api_key=self.settings.gemini_api_key.strip(),
+                http_options=types.HttpOptions(api_version="v1beta"),
+            )
+        return self._tts_client
+
+    def _synthesize_speech_sync(self, text: str) -> bytes:
+        from google.genai import types
+
+        tts_client = self._get_tts_client()
         prompt = f"Read the following health claim update clearly and naturally:\n{text}"
         try:
             response = tts_client.models.generate_content(

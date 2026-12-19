@@ -167,11 +167,14 @@
 
   let activeAudio = null;
   let activeAudioUrl = null;
+  const ttsBlobCache = new Map();
 
   function stopSpeaking() {
     if (activeAudio) {
+      activeAudio.onended = null;
+      activeAudio.onerror = null;
       activeAudio.pause();
-      activeAudio.src = "";
+      activeAudio.removeAttribute("src");
       activeAudio = null;
     }
     if (activeAudioUrl) {
@@ -186,22 +189,26 @@
 
   async function playTtsAudio(text, { onLoading, onPlay, onDone, onError } = {}) {
     stopSpeaking();
-    if (onLoading) onLoading();
     try {
-      const res = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      if (!res.ok) {
-        let msg = `Speech generation failed (${res.status})`;
-        try {
-          const j = await res.json();
-          if (j?.detail) msg = j.detail;
-        } catch {}
-        throw new Error(msg);
+      let blob = ttsBlobCache.get(text);
+      if (!blob) {
+        if (onLoading) onLoading();
+        const res = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        if (!res.ok) {
+          let msg = `Speech generation failed (${res.status})`;
+          try {
+            const j = await res.json();
+            if (j?.detail) msg = j.detail;
+          } catch {}
+          throw new Error(msg);
+        }
+        blob = await res.blob();
+        ttsBlobCache.set(text, blob);
       }
-      const blob = await res.blob();
       activeAudioUrl = URL.createObjectURL(blob);
       activeAudio = new Audio(activeAudioUrl);
       activeAudio.onended = () => {
