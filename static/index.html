@@ -402,17 +402,6 @@
             <p id="decision-status" class="muted hidden"></p>
             <div id="decision-locked" class="decision-locked hidden"></div>
             <div id="decision-form" class="decision-form">
-              <div class="note-input-wrap">
-                <input type="text" id="decision-note" placeholder="Message / reason for customer (required when rejecting)" />
-                <button type="button" id="voice-note-btn" class="mic-btn" title="Record voice note" aria-label="Record voice note">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-                    <line x1="12" y1="19" x2="12" y2="23"/>
-                    <line x1="8" y1="23" x2="16" y2="23"/>
-                  </svg>
-                </button>
-              </div>
               <div class="decision-btn-row">
                 <button type="button" id="approve-btn" class="btn btn-approve">Approve</button>
                 <button type="button" id="needs-info-btn" class="btn btn-info">Request More Info</button>
@@ -424,6 +413,37 @@
         </div>
       </div>
     </section>
+
+    <!-- Adjuster Decision Note Modal (Request More Info / Reject) -->
+    <div id="decision-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal card">
+        <div class="card-head">
+          <h2 id="decision-modal-title">Add Note</h2>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="decision-modal">Close</button>
+        </div>
+        <form id="decision-modal-form" class="stack">
+          <label class="field">
+            <span id="decision-modal-label">Message for Policyholder</span>
+            <div class="note-input-wrap">
+              <input type="text" id="decision-note" placeholder="Enter message or reason..." />
+              <button type="button" id="voice-note-btn" class="mic-btn" title="Record voice note" aria-label="Record voice note">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <line x1="12" y1="19" x2="12" y2="23"/>
+                  <line x1="8" y1="23" x2="16" y2="23"/>
+                </svg>
+              </button>
+            </div>
+          </label>
+          <div id="decision-modal-error" class="alert alert-error hidden" role="alert"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="decision-modal">Cancel</button>
+            <button type="submit" id="decision-modal-submit" class="btn btn-primary">Confirm</button>
+          </div>
+        </form>
+      </div>
+    </div>
   </main>
 
   <script src="/static/app.js"></script>

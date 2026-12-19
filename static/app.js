@@ -13,6 +13,7 @@
     queueSearch: "",
     selectedCustomer: null,
     activeClaim: null,
+    pendingDecisionVerdict: null,
     auditItems: [],
     adjustedPayout: null,
     selectedPolicyFile: null,
@@ -1192,15 +1193,37 @@
     }
   }
 
-  async function saveDecision(finalVerdict) {
+  function openDecisionModal(verdict) {
     if (!state.activeClaim) return;
-    const note = ($("decision-note").value || "").trim();
+    state.pendingDecisionVerdict = verdict;
+    const isReject = verdict === "Rejected";
+    $("decision-modal-title").textContent = isReject ? "Reject Claim" : "Request More Info";
+    $("decision-modal-label").textContent = isReject
+      ? "Rejection Reason (required)"
+      : "Message for Policyholder (optional)";
+    $("decision-note").placeholder = isReject
+      ? "Explain why this claim is being rejected..."
+      : "Specify what missing or corrected documents are needed...";
+    $("decision-note").value = state.activeClaim.adjuster_decision?.note || "";
+    const submitBtn = $("decision-modal-submit");
+    submitBtn.textContent = isReject ? "Confirm Rejection" : "Send Request";
+    submitBtn.className = isReject ? "btn btn-reject" : "btn btn-info";
+    showError("decision-modal-error", "");
+    openModal("decision-modal");
+    $("decision-note").focus();
+  }
+
+  async function saveDecision(finalVerdict, noteText = "") {
+    if (!state.activeClaim) return false;
+    const note = (noteText || "").trim();
+    const errBox = finalVerdict === "Approved" ? "decision-error" : "decision-modal-error";
     if (finalVerdict === "Rejected" && !note) {
-      showError("decision-error", "Please enter a reason before rejecting this claim.");
+      showError(errBox, "Please enter a reason before rejecting this claim.");
       $("decision-note").focus();
-      return;
+      return false;
     }
     showError("decision-error", "");
+    showError("decision-modal-error", "");
     const rec = state.activeClaim.verdict;
     const matchesRec =
       (rec === "Fast-Track Approve" && finalVerdict === "Approved") ||
@@ -1225,8 +1248,10 @@
       );
       state.activeClaim = updated;
       renderClaimDetail(updated);
+      return true;
     } catch (err) {
-      showError("decision-error", err.message);
+      showError(errBox, err.message);
+      return false;
     }
   }
 
@@ -1400,11 +1425,11 @@
     }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showError("decision-error", "Microphone recording is not supported in this browser.");
+      showError("decision-modal-error", "Microphone recording is not supported in this browser.");
       return;
     }
 
-    showError("decision-error", "");
+    showError("decision-modal-error", "");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
@@ -1433,7 +1458,7 @@
           );
           if (res.note) noteInput.value = res.note;
         } catch (err) {
-          showError("decision-error", err.message);
+          showError("decision-modal-error", err.message);
         } finally {
           noteInput.placeholder = prevPlaceholder;
           btn.disabled = false;
@@ -1446,7 +1471,10 @@
       btn.classList.add("recording");
       btn.title = "Click to stop recording";
     } catch {
-      showError("decision-error", "Microphone permission was denied or no microphone was found.");
+      showError(
+        "decision-modal-error",
+        "Microphone permission was denied or no microphone was found."
+      );
     }
   }
 
@@ -2023,9 +2051,19 @@
     renderAuditTable(state.activeClaim, false);
   });
 
-  $("approve-btn").addEventListener("click", () => saveDecision("Approved"));
-  $("needs-info-btn").addEventListener("click", () => saveDecision("Request More Info"));
-  $("reject-btn").addEventListener("click", () => saveDecision("Rejected"));
+  $("approve-btn").addEventListener("click", () => saveDecision("Approved", ""));
+  $("needs-info-btn").addEventListener("click", () => openDecisionModal("Request More Info"));
+  $("reject-btn").addEventListener("click", () => openDecisionModal("Rejected"));
+
+  $("decision-modal-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.pendingDecisionVerdict) return;
+    const ok = await saveDecision(state.pendingDecisionVerdict, $("decision-note").value);
+    if (ok) {
+      state.pendingDecisionVerdict = null;
+      closeModal("decision-modal");
+    }
+  });
 
   // Boot
   (async function init() {
