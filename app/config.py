@@ -12,6 +12,8 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
+    gemini_tts_model: str = "gemini-2.5-flash-preview-tts"
+    gemini_tts_voice: str = "Kore"
 
     max_file_size_mb: int = 8
     max_total_upload_mb: int = 24

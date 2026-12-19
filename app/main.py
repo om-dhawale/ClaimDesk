@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from app.auth import (
     COOKIE_NAME,
@@ -994,6 +995,31 @@ async def adjuster_voice_assistant(
         ) from exc
 
     return {"transcript": reply.transcript, "answer": reply.answer}
+
+
+class TtsRequest(BaseModel):
+    text: str
+
+
+@app.post("/api/tts")
+async def text_to_speech(
+    payload: TtsRequest,
+    _user: UserSession = Depends(get_current_user),
+    extractor: DocumentExtractor = Depends(get_extractor),
+):
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Text is required.")
+    if len(text) > 1000:
+        text = text[:1000]
+    try:
+        wav_bytes = await extractor.synthesize_speech(text)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("action=tts_failed")
+        raise HTTPException(status_code=502, detail="Failed to generate speech audio.") from exc
+    return Response(content=wav_bytes, media_type="audio/wav")
 
 
 @app.patch("/api/claims/{claim_id}/decision", response_model=ClaimRecord)

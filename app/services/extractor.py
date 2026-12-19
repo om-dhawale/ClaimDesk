@@ -8,8 +8,10 @@ check waiting periods, or assign triage verdicts.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import time
+import wave
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -307,3 +309,48 @@ class DocumentExtractor:
             elapsed_ms,
         )
         return reply
+
+    def _synthesize_speech_sync(self, text: str) -> bytes:
+        from google.genai import types
+
+        client = self._get_client()
+        response = client.models.generate_content(
+            model=self.settings.gemini_tts_model,
+            contents=f"Read the following health claim update clearly and naturally:\n{text}",
+            config=types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                            voice_name=self.settings.gemini_tts_voice
+                        )
+                    )
+                ),
+            ),
+        )
+        parts = response.candidates[0].content.parts
+        audio_part = next(
+            (p for p in parts if getattr(p, "inline_data", None) and p.inline_data.data),
+            None,
+        )
+        if audio_part is None:
+            raise RuntimeError("Gemini TTS did not return audio data.")
+        raw_bytes = audio_part.inline_data.data
+        mime = (audio_part.inline_data.mime_type or "").lower()
+        if "wav" in mime:
+            return raw_bytes
+        # Wrap raw 24kHz 16-bit mono PCM in a standard WAV container
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(raw_bytes)
+        return buf.getvalue()
+
+    async def synthesize_speech(self, text: str) -> bytes:
+        started = time.perf_counter()
+        wav_bytes = await asyncio.to_thread(self._synthesize_speech_sync, text)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.info("action=tts_synthesize bytes=%d elapsed_ms=%d", len(wav_bytes), elapsed_ms)
+        return wav_bytes

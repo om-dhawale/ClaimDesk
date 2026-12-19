@@ -165,12 +165,59 @@
     if (id === "customer-claim-modal") stopSpeaking();
   }
 
+  let activeAudio = null;
+  let activeAudioUrl = null;
+
   function stopSpeaking() {
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
+    if (activeAudio) {
+      activeAudio.pause();
+      activeAudio.src = "";
+      activeAudio = null;
+    }
+    if (activeAudioUrl) {
+      URL.revokeObjectURL(activeAudioUrl);
+      activeAudioUrl = null;
     }
     const lbl = $("cust-listen-label");
     if (lbl) lbl.textContent = "Listen";
+    const stopBtn = $("assistant-stop-btn");
+    if (stopBtn) stopBtn.classList.add("hidden");
+  }
+
+  async function playTtsAudio(text, { onLoading, onPlay, onDone, onError } = {}) {
+    stopSpeaking();
+    if (onLoading) onLoading();
+    try {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) {
+        let msg = `Speech generation failed (${res.status})`;
+        try {
+          const j = await res.json();
+          if (j?.detail) msg = j.detail;
+        } catch {}
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      activeAudioUrl = URL.createObjectURL(blob);
+      activeAudio = new Audio(activeAudioUrl);
+      activeAudio.onended = () => {
+        stopSpeaking();
+        if (onDone) onDone();
+      };
+      activeAudio.onerror = () => {
+        stopSpeaking();
+        if (onError) onError("Unable to play audio.");
+      };
+      if (onPlay) onPlay();
+      await activeAudio.play();
+    } catch (err) {
+      stopSpeaking();
+      if (onError) onError(err.message);
+    }
   }
 
   function buildSpokenClaimSummary(claim) {
@@ -1394,21 +1441,20 @@
 
   $("cust-listen-btn").addEventListener("click", () => {
     if (!state.activeCustomerClaim) return;
-    if (!("speechSynthesis" in window)) {
-      showError("app-error", "Speech playback is not supported in this browser.");
-      return;
-    }
-    if (window.speechSynthesis.speaking) {
+    if (activeAudio) {
       stopSpeaking();
       return;
     }
     const text = buildSpokenClaimSummary(state.activeCustomerClaim);
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.rate = 0.98;
-    utter.onend = () => stopSpeaking();
-    utter.onerror = () => stopSpeaking();
-    $("cust-listen-label").textContent = "Stop";
-    window.speechSynthesis.speak(utter);
+    playTtsAudio(text, {
+      onLoading: () => {
+        $("cust-listen-label").textContent = "Loading...";
+      },
+      onPlay: () => {
+        $("cust-listen-label").textContent = "Stop";
+      },
+      onError: (msg) => showError("app-error", msg),
+    });
   });
 
   // Adjuster Voice-to-Note (MediaRecorder -> Gemini audio transcription)
@@ -1485,14 +1531,11 @@
   let assistantChunks = [];
 
   function speakAssistantReply(text) {
-    if (!("speechSynthesis" in window) || !text) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.rate = 1.0;
-    utter.onstart = () => $("assistant-stop-btn").classList.remove("hidden");
-    utter.onend = () => $("assistant-stop-btn").classList.add("hidden");
-    utter.onerror = () => $("assistant-stop-btn").classList.add("hidden");
-    window.speechSynthesis.speak(utter);
+    if (!text) return;
+    playTtsAudio(text, {
+      onPlay: () => $("assistant-stop-btn").classList.remove("hidden"),
+      onError: (msg) => showError("app-error", msg),
+    });
   }
 
   async function toggleVoiceAssistant() {
