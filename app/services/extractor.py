@@ -311,23 +311,39 @@ class DocumentExtractor:
         return reply
 
     def _synthesize_speech_sync(self, text: str) -> bytes:
+        from google import genai
         from google.genai import types
 
-        client = self._get_client()
-        response = client.models.generate_content(
-            model=self.settings.gemini_tts_model,
-            contents=f"Read the following health claim update clearly and naturally:\n{text}",
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config=types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                            voice_name=self.settings.gemini_tts_voice
-                        )
-                    )
-                ),
-            ),
+        if not self.configured:
+            raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+        tts_client = genai.Client(
+            api_key=self.settings.gemini_api_key.strip(),
+            http_options=types.HttpOptions(api_version="v1beta"),
         )
+        prompt = f"Read the following health claim update clearly and naturally:\n{text}"
+        try:
+            response = tts_client.models.generate_content(
+                model=self.settings.gemini_tts_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name=self.settings.gemini_tts_voice
+                            )
+                        )
+                    ),
+                ),
+            )
+        except Exception:
+            # Fallback if the endpoint rejects speech_config and uses the default voice
+            response = tts_client.models.generate_content(
+                model=self.settings.gemini_tts_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_modalities=["AUDIO"]),
+            )
         parts = response.candidates[0].content.parts
         audio_part = next(
             (p for p in parts if getattr(p, "inline_data", None) and p.inline_data.data),
@@ -339,7 +355,6 @@ class DocumentExtractor:
         mime = (audio_part.inline_data.mime_type or "").lower()
         if "wav" in mime:
             return raw_bytes
-        # Wrap raw 24kHz 16-bit mono PCM in a standard WAV container
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)

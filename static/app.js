@@ -1445,6 +1445,7 @@
       stopSpeaking();
       return;
     }
+    showError("cust-detail-error", "");
     const text = buildSpokenClaimSummary(state.activeCustomerClaim);
     playTtsAudio(text, {
       onLoading: () => {
@@ -1453,7 +1454,7 @@
       onPlay: () => {
         $("cust-listen-label").textContent = "Stop";
       },
-      onError: (msg) => showError("app-error", msg),
+      onError: (msg) => showError("cust-detail-error", msg),
     });
   });
 
@@ -1834,6 +1835,7 @@
     $("cust-detail-id").textContent = claim.claim_id;
     $("cust-detail-badge").innerHTML = customerStatusBadge(claim);
     $("cust-detail-policy").textContent = `Policy ${claim.policy_number || claim.policy_id}`;
+    showError("cust-detail-error", "");
 
     const metaParts = [];
     if (claim.adjuster_note) {
