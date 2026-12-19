@@ -1,0 +1,1561 @@
+(() => {
+  const ALLOWED_EXTS = new Set([".pdf", ".png", ".jpg", ".jpeg", ".webp"]);
+
+  const state = {
+    user: null,
+    authRole: "customer",
+    authTab: "signin",
+    policies: [],
+    myClaims: [],
+    queue: [],
+    queueStatus: "all",
+    queueVerdict: "",
+    queueSearch: "",
+    selectedCustomer: null,
+    activeClaim: null,
+    selectedPolicyFile: null,
+    selectedFiles: [],
+    addDocsClaimId: null,
+    addDocsFiles: [],
+    uploadJobs: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function fmtMoney(val, currency) {
+    if (val == null) return "—";
+    const num = Number(val);
+    const str = Number.isFinite(num)
+      ? num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : String(val);
+    return currency ? `${currency} ${str}` : str;
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  }
+
+  function triageLabel(verdict) {
+    if (verdict === "Escalate to Adjuster") return "Flagged";
+    if (verdict === "Fast-Track Approve") return "Fast-Track";
+    if (verdict === "Request More Info") return "Needs Info";
+    return verdict || "";
+  }
+
+  function verdictBadgeClass(verdict) {
+    if (verdict === "Fast-Track Approve" || verdict === "Approved") return "badge badge-approve";
+    if (verdict === "Request More Info") return "badge badge-info";
+    if (verdict === "Escalate to Adjuster" || verdict === "Rejected") return "badge badge-escalate";
+    return "badge";
+  }
+
+  function outcomeBadgeClass(outcome) {
+    if (outcome === "PASS") return "badge badge-approve";
+    if (outcome === "NEEDS_INFO") return "badge badge-info";
+    return "badge badge-escalate";
+  }
+
+  function showError(boxId, message) {
+    const el = $(boxId);
+    if (!el) return;
+    if (!message) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = message;
+      el.classList.remove("hidden");
+    }
+  }
+
+  async function api(url, options = {}) {
+    const res = await fetch(url, options);
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      const msg = data?.detail || `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  function renderUploadJobs() {
+    const el = $("upload-jobs");
+    if (!state.uploadJobs.length) {
+      el.innerHTML = "";
+      el.classList.add("hidden");
+      return;
+    }
+    el.classList.remove("hidden");
+    el.innerHTML = state.uploadJobs
+      .map((j) => {
+        const cls =
+          j.status === "done" ? "job-done" : j.status === "error" ? "job-error" : "";
+        const icon =
+          j.status === "running"
+            ? '<span class="spinner" aria-hidden="true"></span>'
+            : j.status === "done"
+              ? "<strong>&#10003;</strong>"
+              : "<strong>!</strong>";
+        const dismiss =
+          j.status !== "running"
+            ? `<button type="button" class="file-remove" data-dismiss-job="${j.id}" aria-label="Dismiss">&times;</button>`
+            : "";
+        return `
+          <div class="upload-job ${cls}">
+            <div class="upload-job-left">${icon}<span>${esc(j.label)}</span></div>
+            ${dismiss}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function runBackgroundUpload(initialLabel, taskFn, doneLabel) {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const job = { id, label: initialLabel, status: "running" };
+    state.uploadJobs.unshift(job);
+    renderUploadJobs();
+
+    taskFn()
+      .then(async () => {
+        job.status = "done";
+        job.label = doneLabel;
+        renderUploadJobs();
+        await loadCustomerData();
+        setTimeout(() => {
+          state.uploadJobs = state.uploadJobs.filter((j) => j.id !== id);
+          renderUploadJobs();
+        }, 3500);
+      })
+      .catch((err) => {
+        job.status = "error";
+        job.label = `${initialLabel} failed: ${err.message}`;
+        renderUploadJobs();
+      });
+  }
+
+  function openModal(id) {
+    $(id).classList.remove("hidden");
+  }
+
+  function closeModal(id) {
+    $(id).classList.add("hidden");
+  }
+
+  function docCountsText(counts) {
+    if (!counts) return "";
+    const parts = [];
+    if (counts.prescription) parts.push(`${counts.prescription} Rx`);
+    if (counts.bill) parts.push(`${counts.bill} Bill${counts.bill > 1 ? "s" : ""}`);
+    if (counts.other) parts.push(`${counts.other} Other`);
+    return parts.join(" · ") || "0 files";
+  }
+
+  // --- View Switching ---
+
+  function renderSession() {
+    showError("app-error", "");
+    const loggedIn = Boolean(state.user);
+
+    $("topbar").classList.toggle("hidden", !loggedIn);
+    $("auth-view").classList.toggle("hidden", loggedIn);
+    $("user-pill").classList.toggle("hidden", !loggedIn);
+    $("logout-btn").classList.toggle("hidden", !loggedIn);
+    $("customer-view").classList.add("hidden");
+    $("reviewer-queue-view").classList.add("hidden");
+    $("reviewer-detail-view").classList.add("hidden");
+
+    if (!loggedIn) {
+      syncAuthForm();
+      return;
+    }
+
+    $("user-pill").textContent =
+      state.user.role === "reviewer"
+        ? "Claims Adjuster"
+        : state.user.display_name || state.user.username;
+
+    if (state.user.role === "customer") {
+      $("customer-view").classList.remove("hidden");
+      loadCustomerData();
+    } else {
+      $("reviewer-queue-view").classList.remove("hidden");
+      loadReviewerQueue();
+    }
+  }
+
+  // --- Customer Views ---
+
+  async function loadCustomerData() {
+    try {
+      const [policies, claims] = await Promise.all([api("/api/policies"), api("/api/my-claims")]);
+      state.policies = policies;
+      state.myClaims = claims;
+      renderPolicies();
+      renderMyClaims();
+    } catch (err) {
+      showError("app-error", err.message);
+    }
+  }
+
+  function renderPolicies() {
+    const container = $("my-policies-list");
+    if (!state.policies.length) {
+      container.innerHTML =
+        '<p class="muted">No policies saved yet. Click "+ Add Policy" to upload a Policy PDF.</p>';
+      return;
+    }
+
+    container.innerHTML = state.policies
+      .map((p) => {
+        const title = p.policy_number || p.filename;
+        const dates =
+          p.policy_start_date && p.policy_end_date
+            ? `${p.policy_start_date} to ${p.policy_end_date}`
+            : "Dates not extracted";
+        const copay = p.copay_percentage != null ? `${p.copay_percentage}% co-pay` : "Co-pay —";
+        const sublimit =
+          p.opd_sublimit != null
+            ? `Sub-limit ${fmtMoney(p.opd_sublimit, p.currency)}`
+            : "Sub-limit —";
+        const opd =
+          p.opd_covered === true
+            ? '<span class="badge badge-approve">OPD Covered</span>'
+            : p.opd_covered === false
+              ? '<span class="badge badge-escalate">No OPD</span>'
+              : '<span class="badge">OPD Unclear</span>';
+
+        return `
+          <div class="row-card">
+            <div class="row-main">
+              <div class="row-title">
+                <span>${esc(title)}</span>
+                ${opd}
+              </div>
+              <div class="row-meta">
+                <span>${esc(p.insured_name || "Insured not extracted")}</span>
+                <span>${esc(dates)}</span>
+                <span>${esc(copay)}</span>
+                <span>${esc(sublimit)}</span>
+              </div>
+            </div>
+            <div class="row-right">
+              <a class="btn btn-secondary btn-sm" href="/api/policies/${encodeURIComponent(p.policy_id)}/document" target="_blank" rel="noopener">View PDF</a>
+              <button type="button" class="btn btn-danger btn-sm" data-delete-policy="${esc(p.policy_id)}">Delete</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function customerStatusBadge(c) {
+    if (c.status_label !== "Final Decision") {
+      return '<span class="badge">Under Review</span>';
+    }
+    if (c.verdict === "Approved" || c.verdict === "Fast-Track Approve") {
+      return '<span class="badge badge-approve">Approved</span>';
+    }
+    if (c.verdict === "Request More Info") {
+      return '<span class="badge badge-info">More Info Needed</span>';
+    }
+    if (c.verdict === "Rejected") {
+      return '<span class="badge badge-escalate">Rejected</span>';
+    }
+    return '<span class="badge badge-escalate">In Specialist Review</span>';
+  }
+
+  function renderMyClaims() {
+    const container = $("my-claims-list");
+    if (!state.myClaims.length) {
+      container.innerHTML =
+        '<p class="muted">No claims submitted yet. Add a policy first, then click "+ New Claim".</p>';
+      return;
+    }
+
+    container.innerHTML = state.myClaims
+      .map((c) => {
+        const payoutHtml =
+          c.status_label === "Final Decision" &&
+          (c.verdict === "Approved" || c.verdict === "Fast-Track Approve")
+            ? `<div class="claim-payout"><span class="claim-payout-label">Payout</span><strong class="claim-payout-amount">${esc(fmtMoney(c.final_payout, c.currency))}</strong></div>`
+            : "";
+
+        return `
+          <div class="row-card clickable" data-open-cust-claim="${esc(c.claim_id)}">
+            <div class="row-main">
+              <div class="row-title">
+                <code>${esc(c.claim_id)}</code>
+                ${customerStatusBadge(c)}
+              </div>
+              <div class="row-meta">
+                <span>Policy: ${esc(c.policy_number || c.policy_id)}</span>
+                <span>${esc(docCountsText(c.doc_counts))}</span>
+                <span>Submitted ${esc(fmtDate(c.created_at))}</span>
+              </div>
+            </div>
+            <div class="row-right">
+              ${payoutHtml}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function populateClaimPolicySelect() {
+    const select = $("claim-policy-select");
+    if (!state.policies.length) {
+      select.innerHTML = '<option value="">Add a policy in My Policies first</option>';
+      $("claim-submit-btn").disabled = true;
+      return;
+    }
+    select.innerHTML = state.policies
+      .map((p) => {
+        const label = p.policy_number
+          ? `${p.policy_number} (${p.insured_name || p.filename})`
+          : p.filename;
+        return `<option value="${esc(p.policy_id)}">${esc(label)}</option>`;
+      })
+      .join("");
+    $("claim-submit-btn").disabled = false;
+  }
+
+  function isAllowedFile(f) {
+    if (!f || !f.name || f.name.startsWith(".")) return false;
+    const dot = f.name.lastIndexOf(".");
+    const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : "";
+    return ALLOWED_EXTS.has(ext);
+  }
+
+  function fmtSize(bytes) {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
+  async function extractDroppedFiles(dataTransfer) {
+    const items = Array.from(dataTransfer?.items || []);
+    if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+      const files = [];
+      async function walk(entry) {
+        if (!entry) return;
+        if (entry.isFile) {
+          const f = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+          if (f) files.push(f);
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          while (true) {
+            const batch = await new Promise((resolve) =>
+              reader.readEntries(resolve, () => resolve([]))
+            );
+            if (!batch.length) break;
+            for (const child of batch) await walk(child);
+          }
+        }
+      }
+      for (const item of items) {
+        const entry = item.webkitGetAsEntry();
+        if (entry) await walk(entry);
+      }
+      return files;
+    }
+    return Array.from(dataTransfer?.files || []);
+  }
+
+  function setPolicyFile(file) {
+    if (!file) {
+      state.selectedPolicyFile = null;
+      $("policy-selected-file").classList.add("hidden");
+      $("policy-selected-file").innerHTML = "";
+      $("policy-submit-btn").disabled = true;
+      return;
+    }
+    if (!isAllowedFile(file)) {
+      showError("policy-modal-error", "Unsupported file type. Upload a PDF, PNG, JPEG, or WebP.");
+      return;
+    }
+    showError("policy-modal-error", "");
+    state.selectedPolicyFile = file;
+    $("policy-selected-file").classList.remove("hidden");
+    $("policy-selected-file").innerHTML = `
+      <span>${esc(file.name)}</span>
+      <span class="file-item-meta">
+        <span class="muted">${fmtSize(file.size)}</span>
+        <button type="button" class="file-remove" id="remove-policy-file" aria-label="Remove file">&times;</button>
+      </span>
+    `;
+    $("policy-submit-btn").disabled = false;
+  }
+
+  function addSelectedFiles(fileList) {
+    const existingKeys = new Set(state.selectedFiles.map((f) => `${f.name}:${f.size}`));
+    let skipped = 0;
+    for (const f of Array.from(fileList || [])) {
+      if (!isAllowedFile(f)) {
+        if (f && f.name && !f.name.startsWith(".")) skipped += 1;
+        continue;
+      }
+      const key = `${f.name}:${f.size}`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        state.selectedFiles.push(f);
+      }
+    }
+    if (skipped > 0 && !state.selectedFiles.length) {
+      showError("claim-modal-error", "No supported files found. Upload PDF, PNG, JPEG, or WebP.");
+    } else {
+      showError("claim-modal-error", "");
+    }
+    renderSelectedFiles();
+  }
+
+  function renderSelectedFiles() {
+    const ul = $("selected-files-list");
+    const summary = $("selected-files-summary");
+    if (!state.selectedFiles.length) {
+      ul.innerHTML = "";
+      ul.classList.add("hidden");
+      summary.innerHTML = "";
+      summary.classList.add("hidden");
+      return;
+    }
+    const totalBytes = state.selectedFiles.reduce((acc, f) => acc + f.size, 0);
+    summary.classList.remove("hidden");
+    summary.innerHTML = `
+      <span>${state.selectedFiles.length} file${state.selectedFiles.length > 1 ? "s" : ""} selected (${fmtSize(totalBytes)})</span>
+      <button type="button" class="btn btn-ghost btn-sm" id="clear-claim-files">Clear all</button>
+    `;
+    ul.classList.remove("hidden");
+    ul.innerHTML = state.selectedFiles
+      .map(
+        (f, idx) => `
+          <li>
+            <span>${esc(f.name)}</span>
+            <span class="file-item-meta">
+              <span class="muted">${fmtSize(f.size)}</span>
+              <button type="button" class="file-remove" data-remove-claim-file="${idx}" aria-label="Remove ${esc(f.name)}">&times;</button>
+            </span>
+          </li>
+        `
+      )
+      .join("");
+  }
+
+  // --- Reviewer Views ---
+
+  async function loadReviewerQueue() {
+    try {
+      state.queue = await api("/api/claims");
+      renderReviewerQueue();
+    } catch (err) {
+      showError("app-error", err.message);
+    }
+  }
+
+  function renderReviewerQueue() {
+    const pendingCount = state.queue.filter((c) => c.adjuster_status === "pending").length;
+    const approveCount = state.queue.filter((c) => c.verdict === "Fast-Track Approve").length;
+    const infoCount = state.queue.filter((c) => c.verdict === "Request More Info").length;
+    const escCount = state.queue.filter((c) => c.verdict === "Escalate to Adjuster").length;
+
+    $("kpi-pending").textContent = String(pendingCount);
+    $("kpi-approve").textContent = String(approveCount);
+    $("kpi-needs-info").textContent = String(infoCount);
+    $("kpi-escalated").textContent = String(escCount);
+
+    const q = state.queueSearch.trim().toLowerCase();
+    const filtered = state.queue.filter((c) => {
+      if (state.queueStatus === "pending" && c.adjuster_status !== "pending") return false;
+      if (state.queueStatus === "reviewed" && c.adjuster_status === "pending") return false;
+      if (state.queueVerdict && c.verdict !== state.queueVerdict) return false;
+      if (q) {
+        const hay = `${c.claim_id} ${c.customer_name} ${c.policy_number || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const hasFilters = state.queueStatus !== "all" || Boolean(state.queueVerdict) || Boolean(q);
+    $("queue-clear-btn").classList.toggle("hidden", !hasFilters);
+
+    const container = $("queue-list");
+    const backBtn = $("queue-back-customers-btn");
+    const heading = $("queue-heading");
+
+    const verdictRank = {
+      "Escalate to Adjuster": 0,
+      "Request More Info": 1,
+      "Fast-Track Approve": 2,
+    };
+
+    function sortClaims(list) {
+      return [...list].sort((a, b) => {
+        const aPend = a.adjuster_status === "pending" ? 0 : 1;
+        const bPend = b.adjuster_status === "pending" ? 0 : 1;
+        if (aPend !== bPend) return aPend - bPend;
+        const aRank = verdictRank[a.verdict] ?? 3;
+        const bRank = verdictRank[b.verdict] ?? 3;
+        if (aRank !== bRank) return aRank - bRank;
+        return new Date(b.created_at) - new Date(a.created_at);
+      });
+    }
+
+    // Customer-specific Claims view
+    if (state.selectedCustomer) {
+      const custClaims = sortClaims(
+        filtered.filter(
+          (c) =>
+            (c.submitted_by || c.customer_name || "").toLowerCase() ===
+            state.selectedCustomer.key
+        )
+      );
+      backBtn.classList.remove("hidden");
+      heading.textContent = `${state.selectedCustomer.name}'s Claims`;
+
+      if (!custClaims.length) {
+        container.innerHTML = '<p class="muted">No claims match the current filter for this customer.</p>';
+        return;
+      }
+
+      container.innerHTML = custClaims
+        .map((c) => {
+          const isFinalized =
+            c.final_verdict === "Approved" ||
+            c.final_verdict === "Fast-Track Approve" ||
+            c.final_verdict === "Rejected";
+          const finalLabel =
+            c.final_verdict === "Fast-Track Approve" ? "Approved" : c.final_verdict;
+          const titleBadge = isFinalized
+            ? `<span class="${verdictBadgeClass(finalLabel)}">${esc(finalLabel)}</span>`
+            : `<span class="${verdictBadgeClass(c.verdict)}">${esc(triageLabel(c.verdict))}</span>`;
+          const rightStatus = isFinalized
+            ? ""
+            : c.final_verdict === "Request More Info"
+              ? '<span class="badge badge-info">More Info</span>'
+              : '<span class="badge">Pending</span>';
+          return `
+            <div class="row-card clickable" data-open-claim="${esc(c.claim_id)}">
+              <div class="row-main">
+                <div class="row-title">
+                  <code>${esc(c.claim_id)}</code>
+                  ${titleBadge}
+                </div>
+                <div class="row-meta">
+                  <span>Policy: ${esc(c.policy_number || c.policy_id)}</span>
+                  <span>${esc(docCountsText(c.doc_counts))}</span>
+                  <span>${esc(fmtDate(c.created_at))}</span>
+                </div>
+              </div>
+              <div class="row-right">
+                <div class="claim-payout">
+                  <span class="claim-payout-label">${isFinalized ? "Payout" : "Est. Payout"}</span>
+                  <strong class="claim-payout-amount">${esc(fmtMoney(c.final_payout, c.currency))}</strong>
+                </div>
+                ${rightStatus}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      return;
+    }
+
+    // Top-level Customers list view
+    backBtn.classList.add("hidden");
+    heading.textContent = "Customers";
+
+    if (!filtered.length) {
+      container.innerHTML = '<p class="muted">No claims match the current filter.</p>';
+      return;
+    }
+
+    const groups = new Map();
+    for (const c of filtered) {
+      const key = (c.submitted_by || c.customer_name || "unknown").toLowerCase();
+      if (!groups.has(key)) {
+        groups.set(key, { key, name: c.customer_name || c.submitted_by, claims: [] });
+      }
+      groups.get(key).claims.push(c);
+    }
+
+    const sortedGroups = Array.from(groups.values()).map((g) => {
+      g.pending = g.claims.filter((c) => c.adjuster_status === "pending").length;
+      g.escalated = g.claims.filter((c) => c.verdict === "Escalate to Adjuster").length;
+      g.needsInfo = g.claims.filter((c) => c.verdict === "Request More Info").length;
+      g.latest = g.claims.reduce(
+        (max, c) => (new Date(c.created_at) > new Date(max) ? c.created_at : max),
+        g.claims[0].created_at
+      );
+      return g;
+    });
+
+    sortedGroups.sort((a, b) => {
+      if ((b.pending > 0) !== (a.pending > 0)) return b.pending > 0 ? 1 : -1;
+      if (b.pending !== a.pending) return b.pending - a.pending;
+      return a.name.localeCompare(b.name);
+    });
+
+    container.innerHTML = sortedGroups
+      .map((g) => {
+        const total = g.claims.length;
+        const pendingBadge =
+          g.pending > 0
+            ? `<span class="badge badge-info">${g.pending} pending</span>`
+            : '<span class="badge badge-approve">All reviewed</span>';
+        const alertParts = [];
+        if (g.escalated) alertParts.push(`${g.escalated} flagged`);
+        if (g.needsInfo) alertParts.push(`${g.needsInfo} needs info`);
+
+        return `
+          <div class="row-card clickable" data-open-customer="${esc(g.key)}" data-customer-name="${esc(g.name)}">
+            <div class="row-main">
+              <div class="row-title">
+                <span>${esc(g.name)}</span>
+                ${pendingBadge}
+              </div>
+              <div class="row-meta">
+                <span>${total} claim${total > 1 ? "s" : ""}</span>
+                ${alertParts.length ? `<span>${esc(alertParts.join(" · "))}</span>` : ""}
+                <span>Latest ${esc(fmtDate(g.latest))}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function openClaimDetail(claimId) {
+    try {
+      showError("app-error", "");
+      const claim = await api(`/api/claims/${encodeURIComponent(claimId)}`);
+      state.activeClaim = claim;
+      $("reviewer-queue-view").classList.add("hidden");
+      $("reviewer-detail-view").classList.remove("hidden");
+      renderClaimDetail(claim);
+    } catch (err) {
+      showError("app-error", err.message);
+    }
+  }
+
+  const FIELD_LABELS = {
+    policy_number: "Policy Number",
+    insured_name: "Insured Name",
+    policy_start_date: "Policy Start",
+    policy_end_date: "Policy End",
+    waiting_period_days: "Waiting Period",
+    opd_covered: "OPD Coverage",
+    copay_percentage: "Co-Pay %",
+    opd_sublimit: "OPD Sub-Limit",
+    currency: "Currency",
+    patient_name: "Patient Name",
+    doctor_name: "Doctor Name",
+    prescription_date: "Rx Date",
+    doctor_signature_present: "Doctor Signature",
+    invoice_number: "Invoice #",
+    vendor_name: "Vendor",
+    bill_date: "Bill Date",
+    discount_amount: "Discount",
+    tax_amount: "Tax",
+    total_amount: "Grand Total",
+  };
+
+  function humanFieldLabel(field) {
+    if (!field) return "";
+    if (FIELD_LABELS[field]) return FIELD_LABELS[field];
+    const lineMatch = field.match(/^line_items\[(\d+)\]\.(.+)$/);
+    if (lineMatch) {
+      const subMap = {
+        description: "Description",
+        quantity: "Qty",
+        unit_price: "Unit Price",
+        line_total: "Total",
+      };
+      return `Item ${lineMatch[1]} ${subMap[lineMatch[2]] || lineMatch[2]}`;
+    }
+    const rxMatch = field.match(/^prescribed_medicines\[(\d+)\]\.(.+)$/);
+    if (rxMatch) {
+      const subMap = { name: "Medicine", dosage: "Dosage", quantity: "Qty" };
+      return `Rx #${rxMatch[1]} ${subMap[rxMatch[2]] || rxMatch[2]}`;
+    }
+    return field
+      .replaceAll("_", " ")
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+
+  function resolveDocKey(claim, rawDocType) {
+    const docs = claim.documents || {};
+    if (docs[rawDocType]) return rawDocType;
+    if (docs[`${rawDocType}_1`]) return `${rawDocType}_1`;
+    return null;
+  }
+
+  function renderEvidenceDrawer(claim, citations) {
+    if (!citations || !citations.length) return "";
+    const grouped = new Map();
+    for (const c of citations) {
+      const key = c.doc_type || "document";
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(c);
+    }
+
+    const groupsHtml = Array.from(grouped.entries())
+      .map(([docType, items]) => {
+        const docKey = resolveDocKey(claim, docType);
+        const label = docTabLabel(docType);
+        const headerBtn = docKey
+          ? `<button type="button" class="evidence-doc-link" data-jump-doc="${esc(docKey)}">${esc(label)} &#8599;</button>`
+          : `<span class="evidence-doc-title">${esc(label)}</span>`;
+
+        const rowsHtml = items
+          .map(
+            (c) => `
+              <tr>
+                <td class="ev-field">${esc(humanFieldLabel(c.field))}</td>
+                <td class="ev-quote">${c.source_quote ? `"${esc(c.source_quote)}"` : '<span class="muted">—</span>'}</td>
+                <td class="ev-page">${c.page_number ? `p.${c.page_number}` : ""}</td>
+              </tr>
+            `
+          )
+          .join("");
+
+        return `
+          <div class="evidence-group">
+            <div class="evidence-group-head">${headerBtn}</div>
+            <table class="evidence-table">
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        `;
+      })
+      .join("");
+
+    return `
+      <details class="evidence-drawer">
+        <summary>Source Evidence (${citations.length})</summary>
+        <div class="evidence-groups">${groupsHtml}</div>
+      </details>
+    `;
+  }
+
+  function docTabLabel(key) {
+    if (key === "policy") return "Policy";
+    const [cat, idx] = key.split("_");
+    const prefix = cat === "prescription" ? "Prescription" : cat === "bill" ? "Bill" : "Other";
+    return idx ? `${prefix} ${idx}` : prefix;
+  }
+
+  function showClaimDocument(claim, docKey) {
+    const meta = claim.documents[docKey];
+    if (!meta) return;
+
+    document.querySelectorAll("#doc-tabs .doc-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.docKey === docKey);
+    });
+
+    const caption = $("doc-caption");
+    if (meta.classification_reason) {
+      caption.textContent = `${meta.filename} — ${meta.classification_reason}`;
+      caption.classList.remove("hidden");
+    } else {
+      caption.textContent = meta.filename;
+      caption.classList.remove("hidden");
+    }
+
+    const url = `/api/claims/${encodeURIComponent(claim.claim_id)}/documents/${encodeURIComponent(docKey)}`;
+    $("doc-open-link").href = url;
+    const isImage = (meta.content_type || "").startsWith("image/");
+    const iframe = $("doc-iframe");
+    const img = $("doc-img");
+    if (isImage) {
+      iframe.classList.add("hidden");
+      iframe.src = "about:blank";
+      img.classList.remove("hidden");
+      img.src = url;
+    } else {
+      img.classList.add("hidden");
+      img.src = "";
+      iframe.classList.remove("hidden");
+      iframe.src = url;
+    }
+  }
+
+  function renderClaimDetail(claim) {
+    $("detail-customer-name").textContent = claim.customer_name;
+    $("detail-claim-id").textContent = claim.claim_id;
+    $("detail-policy-num").textContent = claim.policy_number ? `Policy ${claim.policy_number}` : "";
+
+    const effectiveVerdict = claim.adjuster_decision?.final_verdict || claim.verdict;
+    const badge = $("detail-verdict-badge");
+    badge.className = verdictBadgeClass(effectiveVerdict);
+    badge.textContent =
+      claim.adjuster_decision?.final_verdict === "Fast-Track Approve"
+        ? "Approved"
+        : triageLabel(effectiveVerdict);
+
+    // Document Tabs
+    const keys = Object.keys(claim.documents || {});
+    const tabsEl = $("doc-tabs");
+    tabsEl.innerHTML = keys
+      .map(
+        (k) => `<button type="button" class="doc-tab" data-doc-key="${esc(k)}">${esc(docTabLabel(k))}</button>`
+      )
+      .join("");
+    if (keys.length) {
+      showClaimDocument(claim, keys[0]);
+    }
+
+    // Payout Breakdown
+    const p = claim.payout;
+    $("payout-grid").innerHTML = [
+      { label: "Total Billed", val: fmtMoney(p.total_billed, p.currency) },
+      { label: "Excluded", val: fmtMoney(p.excluded_non_covered, p.currency) },
+      { label: "Eligible", val: fmtMoney(p.eligible_amount, p.currency) },
+      {
+        label: `Co-Pay (${p.copay_percentage ?? "—"}%)`,
+        val: `-${fmtMoney(p.copay_deducted, p.currency)}`,
+      },
+      {
+        label: "Sub-Limit",
+        val: p.opd_sublimit != null ? fmtMoney(p.opd_sublimit, p.currency) : "—",
+      },
+      { label: "Final Payout", val: fmtMoney(p.final_payout, p.currency), hi: true },
+    ]
+      .map(
+        (item) => `
+          <div class="payout-item ${item.hi ? "highlight" : ""}">
+            <span>${esc(item.label)}</span>
+            <strong>${esc(item.val)}</strong>
+          </div>
+        `
+      )
+      .join("");
+
+    // 6 Rule Checks
+    $("rules-list").innerHTML = (claim.rule_results || [])
+      .map((r) => {
+        const seen = new Set();
+        const findings = [];
+        for (const raw of [r.summary, ...(r.details || [])]) {
+          const text = (raw || "").trim();
+          const norm = text.replace(/\.$/, "").toLowerCase();
+          if (text && !seen.has(norm)) {
+            seen.add(norm);
+            findings.push(text);
+          }
+        }
+        const findingsHtml =
+          findings.length > 1
+            ? `<ul class="rule-findings">${findings.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`
+            : `<p class="rule-summary">${esc(findings[0] || "")}</p>`;
+        const evidenceHtml = renderEvidenceDrawer(claim, r.citations);
+        const openAttr = r.outcome === "PASS" ? "" : "open";
+        return `
+          <details class="rule-card" ${openAttr}>
+            <summary>
+              <span>${r.rule_number}. ${esc(r.name)}</span>
+              <span class="${outcomeBadgeClass(r.outcome)}">${esc(r.outcome)}</span>
+            </summary>
+            <div class="rule-body">
+              ${findingsHtml}
+              ${evidenceHtml}
+            </div>
+          </details>
+        `;
+      })
+      .join("");
+
+    // Adjuster Decision
+    const dec = claim.adjuster_decision;
+    showError("decision-error", "");
+    const statusEl = $("decision-status");
+    const lockedEl = $("decision-locked");
+    const formEl = $("decision-form");
+
+    const isFinalized =
+      dec &&
+      (dec.final_verdict === "Approved" ||
+        dec.final_verdict === "Fast-Track Approve" ||
+        dec.final_verdict === "Rejected");
+
+    if (isFinalized) {
+      const label = dec.final_verdict === "Fast-Track Approve" ? "Approved" : dec.final_verdict;
+      statusEl.classList.add("hidden");
+      formEl.classList.add("hidden");
+      lockedEl.classList.remove("hidden");
+      lockedEl.innerHTML = `
+        <div class="decision-locked-head">
+          <span class="${verdictBadgeClass(label)}">${esc(label)}</span>
+          <span class="muted">Finalized ${esc(fmtDate(dec.decided_at))}</span>
+        </div>
+        ${dec.note ? `<p class="decision-locked-note">${esc(dec.note)}</p>` : ""}
+      `;
+    } else {
+      lockedEl.classList.add("hidden");
+      lockedEl.innerHTML = "";
+      formEl.classList.remove("hidden");
+      if (dec) {
+        statusEl.textContent = `More info requested${dec.note ? ` — ${dec.note}` : ""}`;
+        statusEl.classList.remove("hidden");
+      } else {
+        statusEl.textContent = "";
+        statusEl.classList.add("hidden");
+      }
+      $("decision-note").value = dec?.note || "";
+    }
+  }
+
+  async function saveDecision(finalVerdict) {
+    if (!state.activeClaim) return;
+    const note = ($("decision-note").value || "").trim();
+    if (finalVerdict === "Rejected" && !note) {
+      showError("decision-error", "Please enter a reason before rejecting this claim.");
+      $("decision-note").focus();
+      return;
+    }
+    showError("decision-error", "");
+    const rec = state.activeClaim.verdict;
+    const matchesRec =
+      (rec === "Fast-Track Approve" && finalVerdict === "Approved") ||
+      (rec === "Request More Info" && finalVerdict === "Request More Info");
+    const action = matchesRec ? "confirmed" : "overridden";
+    try {
+      const updated = await api(
+        `/api/claims/${encodeURIComponent(state.activeClaim.claim_id)}/decision`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            final_verdict: finalVerdict,
+            note,
+          }),
+        }
+      );
+      state.activeClaim = updated;
+      renderClaimDetail(updated);
+    } catch (err) {
+      showError("decision-error", err.message);
+    }
+  }
+
+  // --- Event Listeners ---
+
+  const EYE_ICON =
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF_ICON =
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.77 21.77 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.77 21.77 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+  document.querySelectorAll("[data-toggle-password]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = $(btn.dataset.togglePassword);
+      if (!input) return;
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.innerHTML = showing ? EYE_ICON : EYE_OFF_ICON;
+      btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+    });
+  });
+
+  function syncAuthForm() {
+    document.querySelectorAll("[data-auth-role]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.authRole === state.authRole);
+    });
+    const isReviewer = state.authRole === "reviewer";
+    if (isReviewer) state.authTab = "signin";
+    $("auth-mode-tabs").classList.toggle("hidden", isReviewer);
+    document.querySelectorAll("[data-auth-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.authTab === state.authTab);
+    });
+    $("login-form").classList.toggle("hidden", state.authTab !== "signin");
+    $("register-form").classList.toggle("hidden", state.authTab !== "register");
+    $("login-submit").textContent = isReviewer ? "Sign In as Adjuster" : "Sign In";
+    if (isReviewer) {
+      $("login-username").value = "reviewer";
+      $("login-password").value = "reviewer123";
+    } else {
+      $("login-username").value = "";
+      $("login-password").value = "";
+    }
+    showError("auth-error", "");
+  }
+
+  document.querySelectorAll("[data-auth-role]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.authRole = btn.dataset.authRole;
+      syncAuthForm();
+    });
+  });
+
+  document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.authTab = btn.dataset.authTab;
+      syncAuthForm();
+    });
+  });
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    showError("auth-error", "");
+    $("login-submit").disabled = true;
+    try {
+      state.user = await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: $("login-username").value,
+          password: $("login-password").value,
+          role: state.authRole,
+        }),
+      });
+      $("login-form").reset();
+      renderSession();
+    } catch (err) {
+      showError("auth-error", err.message);
+    } finally {
+      $("login-submit").disabled = false;
+    }
+  });
+
+  $("register-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    showError("auth-error", "");
+    $("register-submit").disabled = true;
+    try {
+      state.user = await api("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: $("reg-fullname").value,
+          username: $("reg-username").value,
+          password: $("reg-password").value,
+        }),
+      });
+      $("register-form").reset();
+      renderSession();
+    } catch (err) {
+      showError("auth-error", err.message);
+    } finally {
+      $("register-submit").disabled = false;
+    }
+  });
+
+  $("logout-btn").addEventListener("click", async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    state.user = null;
+    state.selectedCustomer = null;
+    state.activeClaim = null;
+    renderSession();
+  });
+
+  // Customer Tabs
+  document.querySelectorAll("[data-cust-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.custTab;
+      document.querySelectorAll("[data-cust-tab]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.custTab === tab);
+      });
+      $("customer-claims-panel").classList.toggle("hidden", tab !== "claims");
+      $("customer-policies-panel").classList.toggle("hidden", tab !== "policies");
+    });
+  });
+
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+  });
+
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) backdrop.classList.add("hidden");
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+    }
+  });
+
+  $("open-policy-modal-btn").addEventListener("click", () => {
+    $("policy-form").reset();
+    $("policy-file-input").value = "";
+    setPolicyFile(null);
+    showError("policy-modal-error", "");
+    openModal("policy-modal");
+  });
+
+  $("policy-file-input").addEventListener("change", (e) => {
+    setPolicyFile(e.target.files?.[0] || null);
+  });
+
+  const policyDz = $("policy-dropzone");
+  policyDz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    policyDz.classList.add("dragover");
+  });
+  policyDz.addEventListener("dragleave", () => policyDz.classList.remove("dragover"));
+  policyDz.addEventListener("drop", (e) => {
+    e.preventDefault();
+    policyDz.classList.remove("dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) setPolicyFile(file);
+  });
+
+  $("policy-selected-file").addEventListener("click", (e) => {
+    if (e.target.closest("#remove-policy-file")) {
+      $("policy-file-input").value = "";
+      setPolicyFile(null);
+    }
+  });
+
+  $("upload-jobs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-dismiss-job]");
+    if (!btn) return;
+    state.uploadJobs = state.uploadJobs.filter((j) => j.id !== btn.dataset.dismissJob);
+    renderUploadJobs();
+  });
+
+  $("policy-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const file = state.selectedPolicyFile;
+    if (!file) return;
+    closeModal("policy-modal");
+    const fd = new FormData();
+    fd.append("file", file);
+    runBackgroundUpload(
+      `Extracting policy "${file.name}"...`,
+      () => api("/api/policies", { method: "POST", body: fd }),
+      `Policy "${file.name}" saved.`
+    );
+  });
+
+  $("my-policies-list").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-delete-policy]");
+    if (!btn) return;
+    if (
+      !window.confirm(
+        "Remove this saved policy from your account? Previously submitted claims will not be affected."
+      )
+    ) {
+      return;
+    }
+    const policyId = btn.dataset.deletePolicy;
+    try {
+      await api(`/api/policies/${encodeURIComponent(policyId)}`, { method: "DELETE" });
+      await loadCustomerData();
+    } catch (err) {
+      showError("app-error", err.message);
+    }
+  });
+
+  $("open-claim-modal-btn").addEventListener("click", () => {
+    state.selectedFiles = [];
+    renderSelectedFiles();
+    $("claim-files-input").value = "";
+    $("claim-folder-input").value = "";
+    showError("claim-modal-error", "");
+    populateClaimPolicySelect();
+    openModal("claim-modal");
+  });
+
+  $("claim-files-input").addEventListener("change", (e) => {
+    addSelectedFiles(e.target.files);
+    e.target.value = "";
+  });
+  $("claim-folder-input").addEventListener("change", (e) => {
+    addSelectedFiles(e.target.files);
+    e.target.value = "";
+  });
+
+  const dz = $("claim-dropzone");
+  dz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dz.classList.add("dragover");
+  });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    const files = await extractDroppedFiles(e.dataTransfer);
+    addSelectedFiles(files);
+  });
+
+  $("selected-files-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-claim-file]");
+    if (!btn) return;
+    const idx = Number(btn.dataset.removeClaimFile);
+    if (Number.isInteger(idx)) {
+      state.selectedFiles.splice(idx, 1);
+      renderSelectedFiles();
+    }
+  });
+
+  $("selected-files-summary").addEventListener("click", (e) => {
+    if (e.target.closest("#clear-claim-files")) {
+      state.selectedFiles = [];
+      renderSelectedFiles();
+    }
+  });
+
+  $("claim-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const policyId = $("claim-policy-select").value;
+    if (!policyId) {
+      showError("claim-modal-error", "Select a saved policy first.");
+      return;
+    }
+    if (!state.selectedFiles.length) {
+      showError("claim-modal-error", "Select at least one prescription or bill file.");
+      return;
+    }
+    const files = [...state.selectedFiles];
+    closeModal("claim-modal");
+    const fd = new FormData();
+    fd.append("policy_id", policyId);
+    for (const file of files) {
+      fd.append("files", file, file.name);
+    }
+    runBackgroundUpload(
+      `Processing claim (${files.length} file${files.length > 1 ? "s" : ""})...`,
+      () => api("/api/claims", { method: "POST", body: fd }),
+      "Claim submitted and queued for review."
+    );
+  });
+
+  $("refresh-my-claims-btn").addEventListener("click", loadCustomerData);
+  $("refresh-policies-btn").addEventListener("click", loadCustomerData);
+
+  // Additional Documents Upload (Request More Info)
+  function renderAddDocsFiles() {
+    const ul = $("add-docs-file-list");
+    if (!state.addDocsFiles.length) {
+      ul.innerHTML = "";
+      ul.classList.add("hidden");
+      return;
+    }
+    ul.classList.remove("hidden");
+    ul.innerHTML = state.addDocsFiles
+      .map(
+        (f, idx) => `
+          <li>
+            <span>${esc(f.name)}</span>
+            <span class="file-item-meta">
+              <span class="muted">${fmtSize(f.size)}</span>
+              <button type="button" class="file-remove" data-remove-add-doc="${idx}" aria-label="Remove ${esc(f.name)}">&times;</button>
+            </span>
+          </li>
+        `
+      )
+      .join("");
+  }
+
+  function appendAddDocsFiles(fileList) {
+    const existing = new Set(state.addDocsFiles.map((f) => `${f.name}:${f.size}`));
+    for (const f of Array.from(fileList || [])) {
+      if (!isAllowedFile(f)) continue;
+      const key = `${f.name}:${f.size}`;
+      if (!existing.has(key)) {
+        existing.add(key);
+        state.addDocsFiles.push(f);
+      }
+    }
+    renderAddDocsFiles();
+  }
+
+  function showCustomerClaimDoc(claim, docKey) {
+    const doc = (claim.documents || []).find((d) => d.doc_key === docKey);
+    if (!doc) return;
+    document.querySelectorAll("#cust-doc-tabs .doc-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.custDocKey === docKey);
+    });
+    const url = `/api/claims/${encodeURIComponent(claim.claim_id)}/documents/${encodeURIComponent(docKey)}`;
+    $("cust-doc-open-link").href = url;
+    const isImage = /\.(png|jpe?g|webp)$/i.test(doc.filename || "");
+    const iframe = $("cust-doc-iframe");
+    const img = $("cust-doc-img");
+    if (isImage) {
+      iframe.classList.add("hidden");
+      iframe.src = "about:blank";
+      img.classList.remove("hidden");
+      img.src = url;
+    } else {
+      img.classList.add("hidden");
+      img.src = "";
+      iframe.classList.remove("hidden");
+      iframe.src = url;
+    }
+  }
+
+  function openCustomerClaimModal(claimId) {
+    const claim = state.myClaims.find((c) => c.claim_id === claimId);
+    if (!claim) return;
+    state.activeCustomerClaim = claim;
+
+    $("cust-detail-id").textContent = claim.claim_id;
+    $("cust-detail-badge").innerHTML = customerStatusBadge(claim);
+    $("cust-detail-policy").textContent = `Policy ${claim.policy_number || claim.policy_id}`;
+
+    const metaParts = [];
+    if (claim.adjuster_note) {
+      const noteVariant =
+        claim.verdict === "Rejected"
+          ? "note-reject"
+          : claim.verdict === "Request More Info"
+            ? "note-info"
+            : claim.verdict === "Approved" || claim.verdict === "Fast-Track Approve"
+              ? "note-approve"
+              : "";
+      const noteHeading =
+        claim.verdict === "Rejected"
+          ? "Rejection Reason"
+          : claim.verdict === "Request More Info"
+            ? "Message from Adjuster"
+            : "Adjuster Note";
+      metaParts.push(
+        `
+          <div class="adjuster-note-card ${noteVariant}">
+            <span class="adjuster-note-label">${esc(noteHeading)}</span>
+            <p class="adjuster-note-text">${esc(claim.adjuster_note)}</p>
+          </div>
+        `
+      );
+    }
+    if (
+      claim.status_label === "Final Decision" &&
+      (claim.verdict === "Approved" || claim.verdict === "Fast-Track Approve")
+    ) {
+      metaParts.push(
+        `<div class="payout-highlight-card"><span>Approved Payout</span><strong>${esc(fmtMoney(claim.final_payout, claim.currency))}</strong></div>`
+      );
+    }
+    if (claim.missing_or_flagged_items && claim.missing_or_flagged_items.length) {
+      metaParts.push(
+        `<div class="info-callout"><strong>Additional Info Requested</strong><ul>${claim.missing_or_flagged_items
+          .map((item) => `<li>${esc(item)}</li>`)
+          .join("")}</ul></div>`
+      );
+    }
+    metaParts.push(
+      `
+        <div class="meta-kv">
+          <div class="meta-kv-row"><span>Submitted</span><strong>${esc(fmtDate(claim.created_at))}</strong></div>
+          <div class="meta-kv-row"><span>Policy</span><strong>${esc(claim.policy_number || claim.policy_id)}</strong></div>
+          <div class="meta-kv-row"><span>Documents</span><strong>${esc(docCountsText(claim.doc_counts))}</strong></div>
+        </div>
+      `
+    );
+    if (claim.status_label !== "Final Decision") {
+      metaParts.push(
+        '<p class="muted" style="margin: 0;">Your claim is currently being reviewed by a claims adjuster. You will see the decision here once finalized.</p>'
+      );
+    }
+    $("cust-detail-meta").innerHTML = metaParts.join("");
+
+    const docs = claim.documents || [];
+    $("cust-doc-tabs").innerHTML = docs
+      .map(
+        (d) =>
+          `<button type="button" class="doc-tab" data-cust-doc-key="${esc(d.doc_key)}">${esc(docTabLabel(d.doc_key))}</button>`
+      )
+      .join("");
+    if (docs.length) {
+      showCustomerClaimDoc(claim, docs[0].doc_key);
+    }
+
+    const canUpload =
+      claim.status_label === "Final Decision" && claim.verdict === "Request More Info";
+    $("cust-detail-actions").classList.toggle("hidden", !canUpload);
+    openModal("customer-claim-modal");
+  }
+
+  $("my-claims-list").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-open-cust-claim]");
+    if (row) openCustomerClaimModal(row.dataset.openCustClaim);
+  });
+
+  $("cust-doc-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-cust-doc-key]");
+    if (btn && state.activeCustomerClaim) {
+      showCustomerClaimDoc(state.activeCustomerClaim, btn.dataset.custDocKey);
+    }
+  });
+
+  $("cust-detail-upload-btn").addEventListener("click", () => {
+    if (!state.activeCustomerClaim) return;
+    closeModal("customer-claim-modal");
+    state.addDocsClaimId = state.activeCustomerClaim.claim_id;
+    state.addDocsFiles = [];
+    $("add-docs-title").textContent = `Upload Missing Documents (${state.addDocsClaimId})`;
+    $("add-docs-input").value = "";
+    renderAddDocsFiles();
+    showError("add-docs-error", "");
+    openModal("add-docs-modal");
+  });
+
+  $("add-docs-input").addEventListener("change", (e) => {
+    appendAddDocsFiles(e.target.files);
+    e.target.value = "";
+  });
+
+  const addDz = $("add-docs-dropzone");
+  addDz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    addDz.classList.add("dragover");
+  });
+  addDz.addEventListener("dragleave", () => addDz.classList.remove("dragover"));
+  addDz.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    addDz.classList.remove("dragover");
+    const files = await extractDroppedFiles(e.dataTransfer);
+    appendAddDocsFiles(files);
+  });
+
+  $("add-docs-file-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-add-doc]");
+    if (!btn) return;
+    const idx = Number(btn.dataset.removeAddDoc);
+    if (Number.isInteger(idx)) {
+      state.addDocsFiles.splice(idx, 1);
+      renderAddDocsFiles();
+    }
+  });
+
+  $("add-docs-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!state.addDocsClaimId || !state.addDocsFiles.length) {
+      showError("add-docs-error", "Select at least one document to upload.");
+      return;
+    }
+    const claimId = state.addDocsClaimId;
+    const files = [...state.addDocsFiles];
+    closeModal("add-docs-modal");
+    const fd = new FormData();
+    for (const f of files) {
+      fd.append("files", f, f.name);
+    }
+    runBackgroundUpload(
+      `Uploading ${files.length} document${files.length > 1 ? "s" : ""} to ${claimId}...`,
+      () => api(`/api/claims/${encodeURIComponent(claimId)}/documents`, { method: "POST", body: fd }),
+      `Documents added to ${claimId} and resubmitted for review.`
+    );
+  });
+
+  // Reviewer Controls
+  document.querySelectorAll(".kpi-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      const kpi = card.dataset.kpi;
+      if (kpi === "pending") {
+        state.queueStatus = state.queueStatus === "pending" ? "all" : "pending";
+        state.queueVerdict = "";
+      } else {
+        state.queueVerdict = state.queueVerdict === kpi ? "" : kpi;
+        state.queueStatus = "all";
+      }
+      document.querySelectorAll("#queue-status-pills .filter-pill").forEach((p) => {
+        p.classList.toggle("active", p.dataset.status === state.queueStatus);
+      });
+      renderReviewerQueue();
+    });
+  });
+
+  document.querySelectorAll("#queue-status-pills .filter-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.queueStatus = pill.dataset.status;
+      document.querySelectorAll("#queue-status-pills .filter-pill").forEach((p) => {
+        p.classList.toggle("active", p.dataset.status === state.queueStatus);
+      });
+      renderReviewerQueue();
+    });
+  });
+
+  $("queue-search").addEventListener("input", (e) => {
+    state.queueSearch = e.target.value || "";
+    renderReviewerQueue();
+  });
+
+  $("queue-clear-btn").addEventListener("click", () => {
+    state.queueStatus = "all";
+    state.queueVerdict = "";
+    state.queueSearch = "";
+    $("queue-search").value = "";
+    document.querySelectorAll("#queue-status-pills .filter-pill").forEach((p) => {
+      p.classList.toggle("active", p.dataset.status === "all");
+    });
+    renderReviewerQueue();
+  });
+
+  $("refresh-queue-btn").addEventListener("click", loadReviewerQueue);
+
+  $("queue-back-customers-btn").addEventListener("click", () => {
+    state.selectedCustomer = null;
+    renderReviewerQueue();
+  });
+
+  $("queue-list").addEventListener("click", (e) => {
+    const custRow = e.target.closest("[data-open-customer]");
+    if (custRow) {
+      state.selectedCustomer = {
+        key: custRow.dataset.openCustomer,
+        name: custRow.dataset.customerName,
+      };
+      renderReviewerQueue();
+      return;
+    }
+    const row = e.target.closest("[data-open-claim]");
+    if (row) openClaimDetail(row.dataset.openClaim);
+  });
+
+  $("back-to-queue-btn").addEventListener("click", () => {
+    state.activeClaim = null;
+    $("reviewer-detail-view").classList.add("hidden");
+    $("reviewer-queue-view").classList.remove("hidden");
+    loadReviewerQueue();
+  });
+
+  $("doc-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest(".doc-tab");
+    if (btn && state.activeClaim) {
+      showClaimDocument(state.activeClaim, btn.dataset.docKey);
+    }
+  });
+
+  $("rules-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-jump-doc]");
+    if (btn && state.activeClaim) {
+      showClaimDocument(state.activeClaim, btn.dataset.jumpDoc);
+    }
+  });
+
+  $("approve-btn").addEventListener("click", () => saveDecision("Approved"));
+  $("needs-info-btn").addEventListener("click", () => saveDecision("Request More Info"));
+  $("reject-btn").addEventListener("click", () => saveDecision("Rejected"));
+
+  // Boot
+  (async function init() {
+    try {
+      state.user = await api("/api/auth/me");
+    } catch {
+      state.user = null;
+    }
+    renderSession();
+  })();
+})();

@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClaimDesk</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header id="topbar" class="topbar hidden">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="2.5 12 6.5 12 9.5 5 14 19 17 12 21.5 12"/>
+          </svg>
+        </span>
+        <span class="brand-title">ClaimDesk</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="user-pill" class="pill hidden"></span>
+        <button type="button" id="logout-btn" class="btn btn-ghost btn-sm hidden">Sign Out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Auth View -->
+    <section id="auth-view" class="auth-shell hidden">
+      <div class="auth-card">
+        <div class="auth-head">
+          <span class="auth-logo" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="2.5 12 6.5 12 9.5 5 14 19 17 12 21.5 12"/>
+            </svg>
+          </span>
+          <h1>ClaimDesk</h1>
+          <p class="muted">Outpatient health claim management</p>
+        </div>
+
+        <div class="seg-tabs" id="auth-role-tabs">
+          <button type="button" class="seg-tab active" data-auth-role="customer">Policyholder</button>
+          <button type="button" class="seg-tab" data-auth-role="reviewer">Adjuster</button>
+        </div>
+
+        <div class="auth-subtabs" id="auth-mode-tabs">
+          <button type="button" class="auth-subtab active" data-auth-tab="signin">Sign In</button>
+          <button type="button" class="auth-subtab" data-auth-tab="register">Register</button>
+        </div>
+
+        <form id="login-form" class="stack">
+          <label class="field">
+            <span>Username</span>
+            <input type="text" id="login-username" placeholder="Enter your username" required autocomplete="username" />
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <div class="password-wrap">
+              <input type="password" id="login-password" placeholder="Enter your password" required autocomplete="current-password" />
+              <button type="button" class="password-toggle" data-toggle-password="login-password" aria-label="Show password">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/>
+                  <circle cx="12" cy="12" r="3"/>
+                </svg>
+              </button>
+            </div>
+          </label>
+          <button type="submit" class="btn btn-primary btn-lg" id="login-submit">Sign In</button>
+        </form>
+
+        <form id="register-form" class="stack hidden">
+          <label class="field">
+            <span>Full Name</span>
+            <input type="text" id="reg-fullname" placeholder="e.g. Ananya Sharma" required autocomplete="name" />
+          </label>
+          <label class="field">
+            <span>Username</span>
+            <input type="text" id="reg-username" placeholder="Choose a username" required autocomplete="username" />
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <div class="password-wrap">
+              <input type="password" id="reg-password" placeholder="Min 4 characters" minlength="4" required autocomplete="new-password" />
+              <button type="button" class="password-toggle" data-toggle-password="reg-password" aria-label="Show password">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/>
+                  <circle cx="12" cy="12" r="3"/>
+                </svg>
+              </button>
+            </div>
+          </label>
+          <button type="submit" class="btn btn-primary btn-lg" id="register-submit">Create Account</button>
+        </form>
+
+        <div id="auth-error" class="alert alert-error hidden" role="alert"></div>
+      </div>
+    </section>
+
+    <!-- Global App Error & Background Upload Status -->
+    <div id="app-error" class="alert alert-error hidden" role="alert"></div>
+    <div id="upload-jobs" class="upload-jobs hidden" aria-live="polite"></div>
+
+    <!-- Customer Dashboard -->
+    <section id="customer-view" class="hidden">
+      <div class="page-head">
+        <div class="seg-tabs inline-tabs">
+          <button type="button" class="seg-tab active" data-cust-tab="claims">My Claims</button>
+          <button type="button" class="seg-tab" data-cust-tab="policies">My Policies</button>
+        </div>
+        <div class="page-actions">
+          <button type="button" id="open-policy-modal-btn" class="btn btn-secondary btn-sm">+ Add Policy</button>
+          <button type="button" id="open-claim-modal-btn" class="btn btn-primary btn-sm">+ New Claim</button>
+        </div>
+      </div>
+
+      <!-- Customer: My Claims -->
+      <div id="customer-claims-panel" class="card">
+        <div class="card-head">
+          <h2>My Claims</h2>
+          <button type="button" id="refresh-my-claims-btn" class="btn btn-ghost btn-sm">Refresh</button>
+        </div>
+        <div id="my-claims-list" class="list"></div>
+      </div>
+
+      <!-- Customer: My Policies -->
+      <div id="customer-policies-panel" class="card hidden">
+        <div class="card-head">
+          <h2>My Policies</h2>
+          <button type="button" id="refresh-policies-btn" class="btn btn-ghost btn-sm">Refresh</button>
+        </div>
+        <div id="my-policies-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- Add Policy Modal -->
+    <div id="policy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal card">
+        <div class="card-head">
+          <h2>Add Policy</h2>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="policy-modal">Close</button>
+        </div>
+        <form id="policy-form" class="stack">
+          <div id="policy-dropzone" class="dropzone dropzone-interactive" tabindex="0" role="button" aria-label="Upload policy document">
+            <svg class="dropzone-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            <strong>Drag &amp; drop your policy file here</strong>
+            <span class="muted">PDF, PNG, JPEG, or WebP (max 8 MB)</span>
+            <label class="btn btn-secondary btn-sm dropzone-browse">
+              Browse File
+              <input type="file" id="policy-file-input" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden />
+            </label>
+          </div>
+          <div id="policy-selected-file" class="selected-pill hidden"></div>
+          <div id="policy-modal-error" class="alert alert-error hidden"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="policy-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="policy-submit-btn" disabled>Upload &amp; Save Policy</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- New Claim Modal -->
+    <div id="claim-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal card">
+        <div class="card-head">
+          <h2>New Claim</h2>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="claim-modal">Close</button>
+        </div>
+        <form id="claim-form" class="stack">
+          <label class="field">
+            <span>Policy</span>
+            <select id="claim-policy-select" required></select>
+          </label>
+
+          <div class="field">
+            <span>Claim Documents (Prescriptions &amp; Bills)</span>
+            <div id="claim-dropzone" class="dropzone dropzone-interactive">
+              <svg class="dropzone-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+              <strong>Drag &amp; drop files or a folder here</strong>
+              <span class="muted">Files are sorted automatically (PDF, PNG, JPEG, WebP — max 8 MB each / 24 MB total)</span>
+              <div class="dropzone-buttons">
+                <label class="btn btn-secondary btn-sm">
+                  Browse Files
+                  <input type="file" id="claim-files-input" accept=".pdf,.png,.jpg,.jpeg,.webp" multiple hidden />
+                </label>
+                <label class="btn btn-secondary btn-sm">
+                  Browse Folder
+                  <input type="file" id="claim-folder-input" webkitdirectory directory multiple hidden />
+                </label>
+              </div>
+            </div>
+            <div id="selected-files-summary" class="file-summary muted hidden"></div>
+            <ul id="selected-files-list" class="file-list hidden"></ul>
+          </div>
+
+          <div id="claim-modal-error" class="alert alert-error hidden"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="claim-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="claim-submit-btn">Submit Claim</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Customer Claim Detail Modal -->
+    <div id="customer-claim-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal modal-claim card">
+        <div class="claim-modal-head">
+          <div class="detail-bar-left">
+            <code id="cust-detail-id" class="claim-modal-id"></code>
+            <span id="cust-detail-badge"></span>
+            <span id="cust-detail-policy" class="muted"></span>
+          </div>
+          <button type="button" class="modal-close-x" data-close-modal="customer-claim-modal" aria-label="Close">&times;</button>
+        </div>
+
+        <div class="claim-modal-grid">
+          <div class="claim-modal-viewer">
+            <div class="claim-modal-tabs-bar">
+              <div id="cust-doc-tabs" class="doc-tabs"></div>
+              <a id="cust-doc-open-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener">Open &#8599;</a>
+            </div>
+            <div class="preview-wrap preview-wrap-modal">
+              <iframe id="cust-doc-iframe" title="Claim Document Preview"></iframe>
+              <img id="cust-doc-img" class="hidden" alt="Claim document preview" />
+            </div>
+          </div>
+
+          <aside class="claim-modal-side">
+            <div id="cust-detail-meta" class="cust-detail-meta"></div>
+            <div id="cust-detail-actions" class="hidden">
+              <button type="button" id="cust-detail-upload-btn" class="btn btn-primary" style="width: 100%;">+ Upload Missing Documents</button>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+
+    <!-- Upload Additional Documents Modal (Request More Info) -->
+    <div id="add-docs-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal card">
+        <div class="card-head">
+          <h2 id="add-docs-title">Upload Missing Documents</h2>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="add-docs-modal">Close</button>
+        </div>
+        <form id="add-docs-form" class="stack">
+          <div id="add-docs-dropzone" class="dropzone dropzone-interactive">
+            <svg class="dropzone-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            <strong>Drag &amp; drop additional files here</strong>
+            <span class="muted">PDF, PNG, JPEG, or WebP (max 8 MB each)</span>
+            <label class="btn btn-secondary btn-sm dropzone-browse">
+              Browse Files
+              <input type="file" id="add-docs-input" accept=".pdf,.png,.jpg,.jpeg,.webp" multiple hidden />
+            </label>
+          </div>
+          <ul id="add-docs-file-list" class="file-list hidden"></ul>
+          <div id="add-docs-error" class="alert alert-error hidden"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="add-docs-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="add-docs-submit-btn">Upload &amp; Resubmit</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Reviewer Dashboard: Claims Queue -->
+    <section id="reviewer-queue-view" class="hidden">
+      <div class="kpi-grid">
+        <button type="button" class="kpi-card" data-kpi="pending">
+          <span class="kpi-label">Pending Review</span>
+          <strong id="kpi-pending">0</strong>
+        </button>
+        <button type="button" class="kpi-card kpi-approve" data-kpi="Fast-Track Approve">
+          <span class="kpi-label">Fast-Track</span>
+          <strong id="kpi-approve">0</strong>
+        </button>
+        <button type="button" class="kpi-card kpi-info" data-kpi="Request More Info">
+          <span class="kpi-label">Needs Info</span>
+          <strong id="kpi-needs-info">0</strong>
+        </button>
+        <button type="button" class="kpi-card kpi-escalate" data-kpi="Escalate to Adjuster">
+          <span class="kpi-label">Flagged</span>
+          <strong id="kpi-escalated">0</strong>
+        </button>
+      </div>
+
+      <div class="card">
+        <div class="queue-toolbar">
+          <div class="toolbar-left">
+            <button type="button" id="queue-back-customers-btn" class="btn btn-ghost btn-sm hidden">&larr; Customers</button>
+            <h2 id="queue-heading">Customers</h2>
+            <div class="filter-pills" id="queue-status-pills">
+              <button type="button" class="filter-pill active" data-status="all">All</button>
+              <button type="button" class="filter-pill" data-status="pending">Pending</button>
+              <button type="button" class="filter-pill" data-status="reviewed">Reviewed</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="queue-search" class="search-input" placeholder="Search customer or claim ID..." />
+            <button type="button" id="queue-clear-btn" class="btn btn-ghost btn-sm hidden">Clear</button>
+            <button type="button" id="refresh-queue-btn" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+        </div>
+        <div id="queue-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- Reviewer Dashboard: Split-Screen Claim Workbench -->
+    <section id="reviewer-detail-view" class="hidden">
+      <div class="detail-bar">
+        <div class="detail-bar-left">
+          <button type="button" id="back-to-queue-btn" class="btn btn-ghost btn-sm">&larr; Queue</button>
+          <strong id="detail-customer-name"></strong>
+          <code id="detail-claim-id"></code>
+          <span id="detail-policy-num" class="muted"></span>
+        </div>
+        <span id="detail-verdict-badge" class="badge"></span>
+      </div>
+
+      <div class="workbench">
+        <!-- Left Pane: Document Viewer -->
+        <div class="card viewer-pane">
+          <div class="card-head">
+            <div class="toolbar-left">
+              <h3>Documents</h3>
+              <div id="doc-tabs" class="doc-tabs"></div>
+            </div>
+            <a id="doc-open-link" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener">Open &#8599;</a>
+          </div>
+          <p id="doc-caption" class="doc-caption muted hidden"></p>
+          <div class="preview-wrap">
+            <iframe id="doc-iframe" title="Document Preview"></iframe>
+            <img id="doc-img" class="hidden" alt="Claim document preview" />
+          </div>
+        </div>
+
+        <!-- Right Pane: Triage & Decision -->
+        <div class="card decision-pane">
+          <div class="section-block">
+            <h3>Reimbursement Breakdown</h3>
+            <div id="payout-grid" class="payout-grid"></div>
+          </div>
+
+          <div class="section-block">
+            <h3>Rule Checks</h3>
+            <div id="rules-list" class="rules-list"></div>
+          </div>
+
+          <div class="section-block decision-box">
+            <h3>Adjuster Decision</h3>
+            <p id="decision-status" class="muted hidden"></p>
+            <div id="decision-locked" class="decision-locked hidden"></div>
+            <div id="decision-form" class="decision-form">
+              <input type="text" id="decision-note" placeholder="Message / reason for customer (required when rejecting)" />
+              <div class="decision-btn-row">
+                <button type="button" id="approve-btn" class="btn btn-approve">Approve</button>
+                <button type="button" id="needs-info-btn" class="btn btn-info">Request More Info</button>
+                <button type="button" id="reject-btn" class="btn btn-reject">Reject</button>
+              </div>
+            </div>
+            <div id="decision-error" class="alert alert-error hidden" role="alert"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

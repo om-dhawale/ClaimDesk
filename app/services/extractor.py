@@ -1,0 +1,219 @@
+"""Gemini 4 Hydrogen multimodal document classifier and structured extractor.
+
+Invariant: Gemini is used ONLY for document classification/segregation and
+structured extraction with verbatim citations. Never ask Gemini to perform math,
+check waiting periods, or assign triage verdicts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import TypeVar
+
+from pydantic import BaseModel
+
+from app.config import Settings
+from app.models import (
+    BillExtraction,
+    ClaimDocCategory,
+    DocumentClassification,
+    PolicyExtraction,
+    PrescriptionExtraction,
+)
+
+logger = logging.getLogger(__name__)
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+_CLASSIFY_PROMPT = """
+Classify this uploaded outpatient medical claim file into exactly one category:
+- "prescription": A doctor's prescription, clinical consultation note with prescribed medicines, or Rx slip.
+- "bill": A pharmacy receipt, clinic invoice, consultation bill, or itemized medical receipt with charges/totals.
+- "other": Any other document (policy brochure, ID card, lab report without billing, blank/unreadable page).
+
+Return JSON with `category` and a brief 1-sentence `reason`.
+""".strip()
+
+_POLICY_PROMPT = """
+Extract structured fields from this outpatient (OPD) health insurance policy document.
+Rules:
+- Do NOT guess, infer, or calculate missing values.
+- For every field return: value, status ("found", "missing", or "illegible"),
+  source_quote (short verbatim text from the document), and page_number (1-indexed).
+- Format all dates strictly as ISO-8601 YYYY-MM-DD.
+- Return opd_covered as true/false only if explicitly stated; otherwise status="missing".
+- Return copay_percentage as a plain number (e.g., 20 for 20%).
+""".strip()
+
+_PRESCRIPTION_PROMPT = """
+Extract structured fields from this doctor's prescription.
+Rules:
+- Do NOT guess blurry or handwritten text; mark unclear fields status="illegible" with value=null.
+- For doctor_signature_present, set value=true only if a visible signature/stamp is present;
+  if blank set value=false, status="found" and describe it in source_quote;
+  if cropped/blurry set value=null, status="illegible".
+- For every field include source_quote and page_number (1-indexed).
+- Format prescription_date as ISO-8601 YYYY-MM-DD.
+- List every prescribed medicine with name, dosage, and total numeric quantity if shown.
+""".strip()
+
+_BILL_PROMPT = """
+Extract structured fields from this pharmacy or clinic bill/invoice.
+Rules:
+- Do NOT perform arithmetic or fix totals; transcribe exact printed numbers only.
+- Mark unreadable or cropped fields (like a blurred invoice number) status="illegible", value=null.
+- Classify each line item item_type as one of: "medicine", "consultation", "consumable", "other".
+- Include source_quote and page_number (1-indexed) for every field.
+- Format bill_date as ISO-8601 YYYY-MM-DD.
+""".strip()
+
+
+@dataclass
+class SegregatedFile:
+    filename: str
+    mime_type: str
+    data: bytes
+    category: ClaimDocCategory
+    reason: str
+    extraction: PrescriptionExtraction | BillExtraction | None = None
+
+
+class DocumentExtractor:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._client = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.settings.gemini_api_key.strip())
+
+    def _get_client(self):
+        if not self.configured:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in .env to process documents."
+            )
+        if self._client is None:
+            from google import genai
+
+            self._client = genai.Client(api_key=self.settings.gemini_api_key.strip())
+        return self._client
+
+    def _call_structured(
+        self,
+        data: bytes,
+        mime_type: str,
+        prompt: str,
+        schema: type[ModelT],
+    ) -> ModelT:
+        from google.genai import types
+
+        client = self._get_client()
+        response = client.models.generate_content(
+            model=self.settings.gemini_model,
+            contents=[
+                types.Part.from_bytes(data=data, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.0,
+            ),
+        )
+        return schema.model_validate_json(response.text)
+
+    async def extract_policy(
+        self, *, policy_id: str, data: bytes, mime_type: str
+    ) -> PolicyExtraction:
+        started = time.perf_counter()
+        result = await asyncio.to_thread(
+            self._call_structured, data, mime_type, _POLICY_PROMPT, PolicyExtraction
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.info("policy_id=%s action=extract_policy elapsed_ms=%d", policy_id, elapsed_ms)
+        return result
+
+    async def classify_and_extract_claim_files(
+        self,
+        *,
+        claim_id: str,
+        files: list[tuple[str, str, bytes]],
+    ) -> list[SegregatedFile]:
+        """Classify each uploaded file (prescription/bill/other), then extract in parallel."""
+        if not files:
+            raise ValueError("At least one claim file is required.")
+
+        started = time.perf_counter()
+
+        # Step 1: Parallel document classification
+        classifications = await asyncio.gather(
+            *[
+                asyncio.to_thread(
+                    self._call_structured,
+                    data,
+                    mime_type,
+                    _CLASSIFY_PROMPT,
+                    DocumentClassification,
+                )
+                for _, mime_type, data in files
+            ]
+        )
+
+        segregated: list[SegregatedFile] = [
+            SegregatedFile(
+                filename=filename,
+                mime_type=mime_type,
+                data=data,
+                category=cls.category,
+                reason=cls.reason,
+            )
+            for (filename, mime_type, data), cls in zip(files, classifications)
+        ]
+
+        # Step 2: Parallel structured extraction for classified prescriptions & bills
+        extract_indices: list[int] = []
+        extract_tasks = []
+        for idx, item in enumerate(segregated):
+            if item.category == "prescription":
+                extract_indices.append(idx)
+                extract_tasks.append(
+                    asyncio.to_thread(
+                        self._call_structured,
+                        item.data,
+                        item.mime_type,
+                        _PRESCRIPTION_PROMPT,
+                        PrescriptionExtraction,
+                    )
+                )
+            elif item.category == "bill":
+                extract_indices.append(idx)
+                extract_tasks.append(
+                    asyncio.to_thread(
+                        self._call_structured,
+                        item.data,
+                        item.mime_type,
+                        _BILL_PROMPT,
+                        BillExtraction,
+                    )
+                )
+
+        if extract_tasks:
+            extractions = await asyncio.gather(*extract_tasks)
+            for idx, extracted in zip(extract_indices, extractions):
+                segregated[idx].extraction = extracted
+
+        rx_count = sum(1 for s in segregated if s.category == "prescription")
+        bill_count = sum(1 for s in segregated if s.category == "bill")
+        other_count = sum(1 for s in segregated if s.category == "other")
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.info(
+            "claim_id=%s action=segregate_extract rx=%d bill=%d other=%d elapsed_ms=%d",
+            claim_id,
+            rx_count,
+            bill_count,
+            other_count,
+            elapsed_ms,
+        )
+        return segregated
