@@ -70,6 +70,18 @@ Rules:
 """.strip()
 
 
+_VOICE_NOTE_PROMPT = """
+You are assisting a health insurance claims adjuster.
+Listen to the adjuster's short voice recording and turn it into a clear, polite,
+concise 1-2 sentence message addressed to the policyholder explaining the decision
+or requested information.
+Rules:
+- Preserve all specific facts, medicine names, amounts, or reasons the adjuster stated.
+- Do NOT invent new reasons, numbers, or policy rules that the adjuster did not say.
+- Return plain text only (no markdown, no quotes, no preamble).
+""".strip()
+
+
 @dataclass
 class SegregatedFile:
     filename: str
@@ -217,3 +229,29 @@ class DocumentExtractor:
             elapsed_ms,
         )
         return segregated
+
+    def _transcribe_voice_sync(self, data: bytes, mime_type: str, context: str) -> str:
+        from google.genai import types
+
+        client = self._get_client()
+        prompt = _VOICE_NOTE_PROMPT
+        if context:
+            prompt = f"{_VOICE_NOTE_PROMPT}\n\nClaim context (for spelling reference only):\n{context}"
+        response = client.models.generate_content(
+            model=self.settings.gemini_model,
+            contents=[
+                types.Part.from_bytes(data=data, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(temperature=0.1),
+        )
+        return (response.text or "").strip()
+
+    async def transcribe_voice_note(
+        self, *, claim_id: str, data: bytes, mime_type: str, context: str = ""
+    ) -> str:
+        started = time.perf_counter()
+        text = await asyncio.to_thread(self._transcribe_voice_sync, data, mime_type, context)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.info("claim_id=%s action=voice_note elapsed_ms=%d", claim_id, elapsed_ms)
+        return text

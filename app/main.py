@@ -59,6 +59,15 @@ ALLOWED_MIME_TYPES = {
     "image/webp",
 }
 
+ALLOWED_AUDIO_MIME_TYPES = {
+    "audio/webm",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/wav",
+    "audio/x-wav",
+}
+
 app = FastAPI(title="ClaimDesk", version="0.1.0")
 
 _storage_instance: StorageBackend | None = None
@@ -806,6 +815,53 @@ async def add_claim_documents(
         elapsed_ms,
     )
     return _to_customer_claim_summary(claim)
+
+
+@app.post("/api/claims/{claim_id}/voice-note")
+async def create_voice_note(
+    claim_id: str,
+    audio: UploadFile = File(...),
+    _reviewer: UserSession = Depends(require_reviewer),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage),
+    extractor: DocumentExtractor = Depends(get_extractor),
+):
+    claim = storage.get_claim(claim_id)
+    if claim is None:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+
+    raw_mime = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
+    if raw_mime not in ALLOWED_AUDIO_MIME_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{raw_mime}'.")
+
+    data = await audio.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
+    if len(data) > settings.max_file_size_bytes:
+        raise HTTPException(status_code=413, detail="Audio clip exceeds size limit.")
+
+    context_lines = [
+        f"- {r.name}: {r.summary}"
+        for r in claim.rule_results
+        if r.outcome != "PASS"
+    ]
+    if claim.duplicate_invoice_alerts:
+        context_lines.extend(f"- Duplicate: {a}" for a in claim.duplicate_invoice_alerts)
+
+    try:
+        note = await extractor.transcribe_voice_note(
+            claim_id=claim_id,
+            data=data,
+            mime_type=raw_mime,
+            context="\n".join(context_lines),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("claim_id=%s action=voice_note_failed", claim_id)
+        raise HTTPException(status_code=502, detail="Failed to transcribe voice note.") from exc
+
+    return {"note": note}
 
 
 @app.patch("/api/claims/{claim_id}/decision", response_model=ClaimRecord)

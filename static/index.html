@@ -219,7 +219,17 @@
             <span id="cust-detail-badge"></span>
             <span id="cust-detail-policy" class="muted"></span>
           </div>
-          <button type="button" class="modal-close-x" data-close-modal="customer-claim-modal" aria-label="Close">&times;</button>
+          <div class="detail-bar-left">
+            <button type="button" id="cust-listen-btn" class="btn btn-secondary btn-sm" aria-label="Listen to claim status">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+              <span id="cust-listen-label">Listen</span>
+            </button>
+            <button type="button" class="modal-close-x" data-close-modal="customer-claim-modal" aria-label="Close">&times;</button>
+          </div>
         </div>
 
         <div class="claim-modal-grid">
@@ -373,7 +383,17 @@
             <p id="decision-status" class="muted hidden"></p>
             <div id="decision-locked" class="decision-locked hidden"></div>
             <div id="decision-form" class="decision-form">
-              <input type="text" id="decision-note" placeholder="Message / reason for customer (required when rejecting)" />
+              <div class="note-input-wrap">
+                <input type="text" id="decision-note" placeholder="Message / reason for customer (required when rejecting)" />
+                <button type="button" id="voice-note-btn" class="mic-btn" title="Record voice note" aria-label="Record voice note">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                    <line x1="12" y1="19" x2="12" y2="23"/>
+                    <line x1="8" y1="23" x2="16" y2="23"/>
+                  </svg>
+                </button>
+              </div>
               <div class="decision-btn-row">
                 <button type="button" id="approve-btn" class="btn btn-approve">Approve</button>
                 <button type="button" id="needs-info-btn" class="btn btn-info">Request More Info</button>

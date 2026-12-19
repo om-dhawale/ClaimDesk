@@ -161,6 +161,37 @@
 
   function closeModal(id) {
     $(id).classList.add("hidden");
+    if (id === "customer-claim-modal") stopSpeaking();
+  }
+
+  function stopSpeaking() {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    const lbl = $("cust-listen-label");
+    if (lbl) lbl.textContent = "Listen";
+  }
+
+  function buildSpokenClaimSummary(claim) {
+    const parts = [`Claim ${claim.claim_id}`];
+    if (claim.policy_number) parts.push(`under policy ${claim.policy_number}`);
+    if (claim.status_label !== "Final Decision") {
+      parts.push("is currently under review by a claims adjuster.");
+    } else if (claim.verdict === "Approved" || claim.verdict === "Fast-Track Approve") {
+      const payout = fmtMoney(claim.final_payout, claim.currency);
+      parts.push(`has been approved for a payout of ${payout}.`);
+    } else if (claim.verdict === "Request More Info") {
+      parts.push("requires additional information.");
+      if (claim.missing_or_flagged_items?.length) {
+        parts.push(claim.missing_or_flagged_items.join(" "));
+      }
+    } else if (claim.verdict === "Rejected") {
+      parts.push("was not approved.");
+    }
+    if (claim.adjuster_note) {
+      parts.push(`Adjuster note: ${claim.adjuster_note}`);
+    }
+    return parts.join(" ");
   }
 
   function docCountsText(counts) {
@@ -1323,15 +1354,100 @@
 
   document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
     backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) backdrop.classList.add("hidden");
+      if (e.target === backdrop) closeModal(backdrop.id);
     });
   });
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+      document.querySelectorAll(".modal-backdrop").forEach((m) => closeModal(m.id));
     }
   });
+
+  $("cust-listen-btn").addEventListener("click", () => {
+    if (!state.activeCustomerClaim) return;
+    if (!("speechSynthesis" in window)) {
+      showError("app-error", "Speech playback is not supported in this browser.");
+      return;
+    }
+    if (window.speechSynthesis.speaking) {
+      stopSpeaking();
+      return;
+    }
+    const text = buildSpokenClaimSummary(state.activeCustomerClaim);
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 0.98;
+    utter.onend = () => stopSpeaking();
+    utter.onerror = () => stopSpeaking();
+    $("cust-listen-label").textContent = "Stop";
+    window.speechSynthesis.speak(utter);
+  });
+
+  // Adjuster Voice-to-Note (MediaRecorder -> Gemini audio transcription)
+  let mediaRecorder = null;
+  let audioChunks = [];
+
+  async function toggleVoiceNote() {
+    if (!state.activeClaim) return;
+    const btn = $("voice-note-btn");
+
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showError("decision-error", "Microphone recording is not supported in this browser.");
+      return;
+    }
+
+    showError("decision-error", "");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      audioChunks = [];
+      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+      mediaRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        btn.classList.remove("recording");
+        btn.disabled = true;
+        const noteInput = $("decision-note");
+        const prevPlaceholder = noteInput.placeholder;
+        noteInput.placeholder = "Transcribing voice note...";
+        try {
+          const blobType = mediaRecorder.mimeType || "audio/webm";
+          const blob = new Blob(audioChunks, { type: blobType });
+          const fd = new FormData();
+          fd.append("audio", blob, "voice-note.webm");
+          const res = await api(
+            `/api/claims/${encodeURIComponent(state.activeClaim.claim_id)}/voice-note`,
+            { method: "POST", body: fd }
+          );
+          if (res.note) noteInput.value = res.note;
+        } catch (err) {
+          showError("decision-error", err.message);
+        } finally {
+          noteInput.placeholder = prevPlaceholder;
+          btn.disabled = false;
+          mediaRecorder = null;
+          audioChunks = [];
+        }
+      };
+
+      mediaRecorder.start();
+      btn.classList.add("recording");
+      btn.title = "Click to stop recording";
+    } catch {
+      showError("decision-error", "Microphone permission was denied or no microphone was found.");
+    }
+  }
+
+  $("voice-note-btn").addEventListener("click", toggleVoiceNote);
 
   $("open-policy-modal-btn").addEventListener("click", () => {
     $("policy-form").reset();
