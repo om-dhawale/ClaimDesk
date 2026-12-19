@@ -177,6 +177,7 @@ class PayoutBreakdown(BaseModel):
 class AdjusterDecision(BaseModel):
     action: Literal["confirmed", "overridden"]
     final_verdict: AdjusterVerdict | TriageVerdict
+    approved_payout: Decimal | None = None
     note: str = ""
     decided_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -184,6 +185,7 @@ class AdjusterDecision(BaseModel):
 class AdjusterDecisionRequest(BaseModel):
     action: Literal["confirmed", "overridden"]
     final_verdict: AdjusterVerdict
+    approved_payout: Decimal | None = None
     note: str = ""
 
 
@@ -204,6 +206,7 @@ class ClaimRecord(BaseModel):
     medicine_matches: list[MedicineMatchResult] = Field(default_factory=list)
     rule_results: list[RuleResult] = Field(default_factory=list)
     payout: PayoutBreakdown = Field(default_factory=PayoutBreakdown)
+    duplicate_invoice_alerts: list[str] = Field(default_factory=list)
     verdict: TriageVerdict
     adjuster_decision: AdjusterDecision | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

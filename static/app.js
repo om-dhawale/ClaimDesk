@@ -13,6 +13,8 @@
     queueSearch: "",
     selectedCustomer: null,
     activeClaim: null,
+    auditItems: [],
+    adjustedPayout: null,
     selectedPolicyFile: null,
     selectedFiles: [],
     addDocsClaimId: null,
@@ -799,6 +801,214 @@
     }
   }
 
+  function buildAuditItems(claim) {
+    const bills = claim.extracted?.bills || [];
+    const matches = [...(claim.medicine_matches || [])];
+    const items = [];
+    let matchCursor = 0;
+
+    bills.forEach((bill, bIdx) => {
+      const billKey = bills.length === 1 && claim.documents?.bill ? "bill" : `bill_${bIdx + 1}`;
+      const billLabel = `Bill ${bIdx + 1}`;
+      (bill.line_items || []).forEach((li, lIdx) => {
+        const desc = li.description?.value || "[Illegible item]";
+        const qty = li.quantity?.status === "found" && li.quantity?.value != null ? Number(li.quantity.value) : null;
+        const amount =
+          li.line_total?.status === "found" && li.line_total?.value != null
+            ? Number(li.line_total.value)
+            : 0;
+
+        let status = "Covered";
+        let statusCls = "badge badge-approve";
+        let included = true;
+        let qtyText = qty != null ? String(qty) : "—";
+
+        if (li.item_type === "medicine") {
+          const m = matches[matchCursor] || null;
+          matchCursor += 1;
+          if (!m || m.match_type === "unmatched") {
+            status = "Unprescribed";
+            statusCls = "badge badge-escalate";
+            included = false;
+          } else if (m.match_type === "illegible") {
+            status = "Illegible";
+            statusCls = "badge badge-info";
+            included = false;
+          } else if (m.match_type === "brand_generic_equiv") {
+            status = "Substitution";
+            statusCls = "badge badge-info";
+            included = false;
+          } else if (
+            m.billed_qty != null &&
+            m.prescribed_qty != null &&
+            Number(m.billed_qty) > Number(m.prescribed_qty)
+          ) {
+            status = "Over-Qty";
+            statusCls = "badge badge-escalate";
+            included = false;
+            qtyText = `${m.billed_qty} / ${m.prescribed_qty} Rx`;
+          } else if (m.prescribed_qty != null) {
+            qtyText = `${m.billed_qty ?? qty ?? "—"} / ${m.prescribed_qty} Rx`;
+            if (m.billed_qty != null && Number(m.billed_qty) < Number(m.prescribed_qty)) {
+              status = "Partial Fill";
+            }
+          }
+        } else if (li.item_type === "consultation") {
+          status = "Covered";
+          statusCls = "badge badge-approve";
+          included = true;
+        } else {
+          status = "Excluded";
+          statusCls = "badge";
+          included = false;
+        }
+
+        items.push({
+          id: `${bIdx}-${lIdx}`,
+          billKey,
+          billLabel,
+          desc,
+          itemType: li.item_type,
+          qtyText,
+          amount,
+          status,
+          statusCls,
+          defaultIncluded: included,
+          included,
+        });
+      });
+    });
+    return items;
+  }
+
+  function renderPayoutGrid(claim, customCalc) {
+    const p = claim.payout;
+    const dec = claim.adjuster_decision;
+    const savedOverride =
+      dec &&
+      dec.approved_payout != null &&
+      (dec.final_verdict === "Approved" || dec.final_verdict === "Fast-Track Approve");
+
+    const totalBilled = customCalc ? customCalc.totalBilled : Number(p.total_billed || 0);
+    const excluded = customCalc ? customCalc.excluded : Number(p.excluded_non_covered || 0);
+    const eligible = customCalc ? customCalc.eligible : Number(p.eligible_amount || 0);
+    const copayDed = customCalc ? customCalc.copayDeducted : Number(p.copay_deducted || 0);
+    const finalPay = customCalc
+      ? customCalc.finalPayout
+      : savedOverride
+        ? Number(dec.approved_payout)
+        : Number(p.final_payout || 0);
+
+    const finalLabel = customCalc
+      ? "Adjusted Payout"
+      : savedOverride
+        ? "Approved Payout"
+        : "Final Payout";
+
+    $("reset-payout-btn").classList.toggle("hidden", !customCalc);
+    $("payout-grid").innerHTML = [
+      { label: "Total Billed", val: fmtMoney(totalBilled, p.currency) },
+      { label: "Excluded", val: fmtMoney(excluded, p.currency) },
+      { label: "Eligible", val: fmtMoney(eligible, p.currency) },
+      {
+        label: `Co-Pay (${p.copay_percentage ?? "—"}%)`,
+        val: `-${fmtMoney(copayDed, p.currency)}`,
+      },
+      {
+        label: "Sub-Limit",
+        val: p.opd_sublimit != null ? fmtMoney(p.opd_sublimit, p.currency) : "—",
+      },
+      { label: finalLabel, val: fmtMoney(finalPay, p.currency), hi: true },
+    ]
+      .map(
+        (item) => `
+          <div class="payout-item ${item.hi ? "highlight" : ""}">
+            <span>${esc(item.label)}</span>
+            <strong>${esc(item.val)}</strong>
+          </div>
+        `
+      )
+      .join("");
+  }
+
+  function recalcAdjustedPayout(claim) {
+    const anyChanged = state.auditItems.some((it) => it.included !== it.defaultIncluded);
+    if (!anyChanged) {
+      state.adjustedPayout = null;
+      renderPayoutGrid(claim, null);
+      return;
+    }
+    const totalBilled = state.auditItems.reduce((s, it) => s + it.amount, 0);
+    const eligible = state.auditItems.reduce((s, it) => (it.included ? s + it.amount : s), 0);
+    const excluded = Math.max(0, totalBilled - eligible);
+    const copayPct = claim.payout?.copay_percentage != null ? Number(claim.payout.copay_percentage) : 0;
+    const copayDeducted = Math.round(eligible * (copayPct / 100) * 100) / 100;
+    const afterCopay = Math.max(0, Math.round((eligible - copayDeducted) * 100) / 100);
+    const sublimit = claim.payout?.opd_sublimit != null ? Number(claim.payout.opd_sublimit) : null;
+    const finalPayout = sublimit != null ? Math.min(afterCopay, sublimit) : afterCopay;
+
+    state.adjustedPayout = finalPayout;
+    renderPayoutGrid(claim, {
+      totalBilled,
+      excluded,
+      eligible,
+      copayDeducted,
+      finalPayout,
+    });
+  }
+
+  function renderAuditTable(claim, isFinalized) {
+    const sec = $("line-items-section");
+    const wrap = $("line-items-wrap");
+    if (!state.auditItems.length) {
+      sec.classList.add("hidden");
+      wrap.innerHTML = "";
+      return;
+    }
+    sec.classList.remove("hidden");
+    const curr = claim.payout?.currency || "";
+    const rows = state.auditItems
+      .map((it) => {
+        const disabledAttr = isFinalized ? "disabled" : "";
+        const checkedAttr = it.included ? "checked" : "";
+        const rowCls = it.included ? "" : "row-excluded";
+        return `
+          <tr class="${rowCls}">
+            <td>
+              <input type="checkbox" class="audit-check" data-audit-id="${esc(it.id)}" ${checkedAttr} ${disabledAttr} aria-label="Include ${esc(it.desc)}" />
+            </td>
+            <td>
+              <button type="button" class="evidence-doc-link" data-jump-doc="${esc(it.billKey)}">${esc(it.billLabel)}</button>
+            </td>
+            <td>
+              <span>${esc(it.desc)}</span>
+              <span class="audit-item-sub">${esc(it.itemType)}</span>
+            </td>
+            <td class="num">${esc(it.qtyText)}</td>
+            <td><span class="${it.statusCls}">${esc(it.status)}</span></td>
+            <td class="num">${esc(fmtMoney(it.amount, curr))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    wrap.innerHTML = `
+      <table class="audit-table">
+        <thead>
+          <tr>
+            <th></th>
+            <th>Bill</th>
+            <th>Line Item</th>
+            <th class="num">Qty</th>
+            <th>Status</th>
+            <th class="num">Amount</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    `;
+  }
+
   function renderClaimDetail(claim) {
     $("detail-customer-name").textContent = claim.customer_name;
     $("detail-claim-id").textContent = claim.claim_id;
@@ -812,6 +1022,20 @@
         ? "Approved"
         : triageLabel(effectiveVerdict);
 
+    // Duplicate Invoice Alert Banner
+    const dupBox = $("duplicate-alert-box");
+    const dupAlerts = claim.duplicate_invoice_alerts || [];
+    if (dupAlerts.length) {
+      dupBox.classList.remove("hidden");
+      dupBox.innerHTML = `
+        <strong>Duplicate Invoice Alert</strong>
+        <ul>${dupAlerts.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>
+      `;
+    } else {
+      dupBox.classList.add("hidden");
+      dupBox.innerHTML = "";
+    }
+
     // Document Tabs
     const keys = Object.keys(claim.documents || {});
     const tabsEl = $("doc-tabs");
@@ -824,31 +1048,18 @@
       showClaimDocument(claim, keys[0]);
     }
 
-    // Payout Breakdown
-    const p = claim.payout;
-    $("payout-grid").innerHTML = [
-      { label: "Total Billed", val: fmtMoney(p.total_billed, p.currency) },
-      { label: "Excluded", val: fmtMoney(p.excluded_non_covered, p.currency) },
-      { label: "Eligible", val: fmtMoney(p.eligible_amount, p.currency) },
-      {
-        label: `Co-Pay (${p.copay_percentage ?? "—"}%)`,
-        val: `-${fmtMoney(p.copay_deducted, p.currency)}`,
-      },
-      {
-        label: "Sub-Limit",
-        val: p.opd_sublimit != null ? fmtMoney(p.opd_sublimit, p.currency) : "—",
-      },
-      { label: "Final Payout", val: fmtMoney(p.final_payout, p.currency), hi: true },
-    ]
-      .map(
-        (item) => `
-          <div class="payout-item ${item.hi ? "highlight" : ""}">
-            <span>${esc(item.label)}</span>
-            <strong>${esc(item.val)}</strong>
-          </div>
-        `
-      )
-      .join("");
+    const dec = claim.adjuster_decision;
+    const isFinalized =
+      dec &&
+      (dec.final_verdict === "Approved" ||
+        dec.final_verdict === "Fast-Track Approve" ||
+        dec.final_verdict === "Rejected");
+
+    // Payout Breakdown & Interactive Line-Item Audit Table
+    state.auditItems = buildAuditItems(claim);
+    state.adjustedPayout = null;
+    renderPayoutGrid(claim, null);
+    renderAuditTable(claim, Boolean(isFinalized));
 
     // Incomplete packet notice (avoids 6 repetitive open rule cards when Rx or Bill is missing)
     const rxCount = (claim.extracted?.prescriptions || []).length;
@@ -910,20 +1121,17 @@
         .join("");
 
     // Adjuster Decision
-    const dec = claim.adjuster_decision;
     showError("decision-error", "");
     const statusEl = $("decision-status");
     const lockedEl = $("decision-locked");
     const formEl = $("decision-form");
 
-    const isFinalized =
-      dec &&
-      (dec.final_verdict === "Approved" ||
-        dec.final_verdict === "Fast-Track Approve" ||
-        dec.final_verdict === "Rejected");
-
     if (isFinalized) {
       const label = dec.final_verdict === "Fast-Track Approve" ? "Approved" : dec.final_verdict;
+      const payoutSummary =
+        label === "Approved" && dec.approved_payout != null
+          ? `<p class="decision-locked-note"><strong>Approved Payout:</strong> ${esc(fmtMoney(dec.approved_payout, claim.payout?.currency))}</p>`
+          : "";
       statusEl.classList.add("hidden");
       formEl.classList.add("hidden");
       lockedEl.classList.remove("hidden");
@@ -932,6 +1140,7 @@
           <span class="${verdictBadgeClass(label)}">${esc(label)}</span>
           <span class="muted">Finalized ${esc(fmtDate(dec.decided_at))}</span>
         </div>
+        ${payoutSummary}
         ${dec.note ? `<p class="decision-locked-note">${esc(dec.note)}</p>` : ""}
       `;
     } else {
@@ -963,17 +1172,21 @@
       (rec === "Fast-Track Approve" && finalVerdict === "Approved") ||
       (rec === "Request More Info" && finalVerdict === "Request More Info");
     const action = matchesRec ? "confirmed" : "overridden";
+    const body = {
+      action,
+      final_verdict: finalVerdict,
+      note,
+    };
+    if (finalVerdict === "Approved" && state.adjustedPayout != null) {
+      body.approved_payout = state.adjustedPayout.toFixed(2);
+    }
     try {
       const updated = await api(
         `/api/claims/${encodeURIComponent(state.activeClaim.claim_id)}/decision`,
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action,
-            final_verdict: finalVerdict,
-            note,
-          }),
+          body: JSON.stringify(body),
         }
       );
       state.activeClaim = updated;
@@ -1568,6 +1781,34 @@
     if (btn && state.activeClaim) {
       showClaimDocument(state.activeClaim, btn.dataset.jumpDoc);
     }
+  });
+
+  $("line-items-wrap").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-jump-doc]");
+    if (btn && state.activeClaim) {
+      showClaimDocument(state.activeClaim, btn.dataset.jumpDoc);
+    }
+  });
+
+  $("line-items-wrap").addEventListener("change", (e) => {
+    const cb = e.target.closest("[data-audit-id]");
+    if (!cb || !state.activeClaim) return;
+    const item = state.auditItems.find((it) => it.id === cb.dataset.auditId);
+    if (!item) return;
+    item.included = cb.checked;
+    const tr = cb.closest("tr");
+    if (tr) tr.classList.toggle("row-excluded", !item.included);
+    recalcAdjustedPayout(state.activeClaim);
+  });
+
+  $("reset-payout-btn").addEventListener("click", () => {
+    if (!state.activeClaim) return;
+    state.auditItems.forEach((it) => {
+      it.included = it.defaultIncluded;
+    });
+    state.adjustedPayout = null;
+    renderPayoutGrid(state.activeClaim, null);
+    renderAuditTable(state.activeClaim, false);
   });
 
   $("approve-btn").addEventListener("click", () => saveDecision("Approved"));

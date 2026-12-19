@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -255,6 +256,11 @@ def _to_customer_claim_summary(claim: ClaimRecord) -> CustomerClaimSummary:
                 if txt and norm not in seen_local:
                     seen_local.add(norm)
                     flagged.append(txt)
+    effective_payout = (
+        claim.adjuster_decision.approved_payout
+        if claim.adjuster_decision.approved_payout is not None
+        else claim.payout.final_payout
+    )
     return CustomerClaimSummary(
         claim_id=claim.claim_id,
         policy_id=claim.policy_id,
@@ -262,7 +268,7 @@ def _to_customer_claim_summary(claim: ClaimRecord) -> CustomerClaimSummary:
         status_label="Final Decision",
         verdict=final_verdict,
         final_payout=(
-            claim.payout.final_payout
+            effective_payout
             if final_verdict in ("Approved", "Fast-Track Approve")
             else None
         ),
@@ -273,6 +279,41 @@ def _to_customer_claim_summary(claim: ClaimRecord) -> CustomerClaimSummary:
         adjuster_note=note,
         created_at=claim.created_at,
     )
+
+
+def _detect_duplicate_invoices(
+    *,
+    claim_id: str,
+    username: str,
+    bills: list[BillExtraction],
+    storage: StorageBackend,
+) -> list[str]:
+    current_invoices: dict[str, str] = {}
+    for b in bills:
+        if b.invoice_number.status == "found" and b.invoice_number.value:
+            raw = b.invoice_number.value.strip()
+            norm = raw.lower()
+            if norm:
+                current_invoices[norm] = raw
+    if not current_invoices:
+        return []
+
+    alerts: list[str] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    prior_claims = storage.list_claims_for_customer(username, limit=200)
+    for other in prior_claims:
+        if other.claim_id == claim_id:
+            continue
+        for ob in other.extracted.bills:
+            if ob.invoice_number.status == "found" and ob.invoice_number.value:
+                norm = ob.invoice_number.value.strip().lower()
+                if norm in current_invoices and (norm, other.claim_id) not in seen_pairs:
+                    seen_pairs.add((norm, other.claim_id))
+                    alerts.append(
+                        f"Invoice '{current_invoices[norm]}' was previously submitted in "
+                        f"claim {other.claim_id} ({other.created_at.strftime('%Y-%m-%d')})."
+                    )
+    return alerts
 
 
 # --- Health ---
@@ -553,6 +594,14 @@ async def create_claim(
         rx_bill_max_days=settings.rx_bill_max_days,
         math_tolerance=settings.bill_math_tolerance,
     )
+    duplicate_alerts = _detect_duplicate_invoices(
+        claim_id=claim_id,
+        username=user.username,
+        bills=extracted_bundle.bills,
+        storage=storage,
+    )
+    if duplicate_alerts:
+        verdict = "Escalate to Adjuster"
 
     now = datetime.now(timezone.utc)
     policy_number = (
@@ -571,6 +620,7 @@ async def create_claim(
         medicine_matches=matches,
         rule_results=rule_results,
         payout=payout,
+        duplicate_invoice_alerts=duplicate_alerts,
         verdict=verdict,
         created_at=now,
         updated_at=now,
@@ -729,9 +779,18 @@ async def add_claim_documents(
         rx_bill_max_days=settings.rx_bill_max_days,
         math_tolerance=settings.bill_math_tolerance,
     )
+    duplicate_alerts = _detect_duplicate_invoices(
+        claim_id=claim_id,
+        username=user.username,
+        bills=claim.extracted.bills,
+        storage=storage,
+    )
+    if duplicate_alerts:
+        verdict = "Escalate to Adjuster"
     claim.rule_results = rule_results
     claim.medicine_matches = matches
     claim.payout = payout
+    claim.duplicate_invoice_alerts = duplicate_alerts
     claim.verdict = verdict
     claim.adjuster_decision = None
     claim.updated_at = datetime.now(timezone.utc)
@@ -774,9 +833,17 @@ def update_claim_decision(
         raise HTTPException(
             status_code=400, detail="Please provide a reason when rejecting a claim."
         )
+    approved_payout: Decimal | None = None
+    if payload.final_verdict == "Approved" and payload.approved_payout is not None:
+        if payload.approved_payout < Decimal("0.00"):
+            raise HTTPException(status_code=400, detail="Approved payout cannot be negative.")
+        approved_payout = payload.approved_payout.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
     decision = AdjusterDecision(
         action=payload.action,
         final_verdict=payload.final_verdict,
+        approved_payout=approved_payout,
         note=note,
     )
     updated = storage.update_decision(claim_id, decision)

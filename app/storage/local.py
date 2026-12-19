@@ -222,6 +222,13 @@ class LocalStorageBackend:
         summaries: list[ClaimSummary] = []
         for row in rows:
             claim = ClaimRecord.model_validate_json(row["payload"])
+            effective_payout = (
+                claim.adjuster_decision.approved_payout
+                if claim.adjuster_decision
+                and claim.adjuster_decision.approved_payout is not None
+                and claim.adjuster_decision.final_verdict in ("Approved", "Fast-Track Approve")
+                else claim.payout.final_payout
+            )
             summaries.append(
                 ClaimSummary(
                     claim_id=claim.claim_id,
@@ -230,7 +237,7 @@ class LocalStorageBackend:
                     customer_name=claim.customer_name,
                     submitted_by=claim.submitted_by,
                     verdict=claim.verdict,
-                    final_payout=claim.payout.final_payout,
+                    final_payout=effective_payout,
                     currency=claim.payout.currency,
                     adjuster_status=claim.adjuster_decision.action
                     if claim.adjuster_decision

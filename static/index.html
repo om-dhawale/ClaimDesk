@@ -348,9 +348,19 @@
 
         <!-- Right Pane: Triage & Decision -->
         <div class="card decision-pane">
+          <div id="duplicate-alert-box" class="duplicate-alert hidden" role="alert"></div>
+
           <div class="section-block">
-            <h3>Reimbursement Breakdown</h3>
+            <div class="section-head">
+              <h3>Reimbursement Breakdown</h3>
+              <button type="button" id="reset-payout-btn" class="btn btn-ghost btn-sm hidden">Reset Payout</button>
+            </div>
             <div id="payout-grid" class="payout-grid"></div>
+          </div>
+
+          <div id="line-items-section" class="section-block hidden">
+            <h3>Line-Item Audit</h3>
+            <div id="line-items-wrap" class="audit-table-wrap"></div>
           </div>
 
           <div class="section-block">
