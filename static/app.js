@@ -1512,24 +1512,99 @@
 
   $("voice-note-btn").addEventListener("click", toggleVoiceNote);
 
-  // Adjuster Voice Assistant (all claims + currently open claim)
-  let assistantRecorder = null;
-  let assistantChunks = [];
+  // Adjuster Real-Time Live Voice Assistant (WebSocket <-> Gemini Live API)
+  let liveWs = null;
+  let liveMicStream = null;
+  let liveMicCtx = null;
+  let liveMicProcessor = null;
+  let livePlayCtx = null;
+  let liveNextPlayTime = 0;
+  let liveActiveSources = [];
+  let liveInText = "";
+  let liveOutText = "";
 
-  function speakAssistantReply(text) {
-    if (!text) return;
-    playTtsAudio(text, {
-      onPlay: () => $("assistant-stop-btn").classList.remove("hidden"),
-      onError: (msg) => showError("app-error", msg),
+  function clearLivePlayback() {
+    liveActiveSources.forEach((s) => {
+      try {
+        s.stop();
+      } catch {}
     });
+    liveActiveSources = [];
+    if (livePlayCtx) liveNextPlayTime = livePlayCtx.currentTime;
+  }
+
+  function schedulePcm24k(arrayBuffer) {
+    if (!livePlayCtx) {
+      livePlayCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+      liveNextPlayTime = livePlayCtx.currentTime;
+    }
+    if (livePlayCtx.state === "suspended") livePlayCtx.resume();
+    const int16 = new Int16Array(arrayBuffer);
+    if (!int16.length) return;
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+
+    const buffer = livePlayCtx.createBuffer(1, float32.length, 24000);
+    buffer.copyToChannel(float32, 0);
+    const src = livePlayCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(livePlayCtx.destination);
+    const startAt = Math.max(livePlayCtx.currentTime + 0.02, liveNextPlayTime);
+    src.start(startAt);
+    liveNextPlayTime = startAt + buffer.duration;
+    liveActiveSources.push(src);
+    src.onended = () => {
+      liveActiveSources = liveActiveSources.filter((s) => s !== src);
+    };
+  }
+
+  function downsampleTo16kPcm(float32, inRate) {
+    const ratio = inRate / 16000;
+    const outLen = Math.floor(float32.length / ratio);
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const sample = Math.max(-1, Math.min(1, float32[Math.floor(i * ratio)]));
+      out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+    }
+    return out.buffer;
+  }
+
+  function stopLiveAssistant() {
+    clearLivePlayback();
+    if (liveMicProcessor) {
+      liveMicProcessor.disconnect();
+      liveMicProcessor = null;
+    }
+    if (liveMicCtx) {
+      liveMicCtx.close().catch(() => {});
+      liveMicCtx = null;
+    }
+    if (liveMicStream) {
+      liveMicStream.getTracks().forEach((t) => t.stop());
+      liveMicStream = null;
+    }
+    if (livePlayCtx) {
+      livePlayCtx.close().catch(() => {});
+      livePlayCtx = null;
+    }
+    if (liveWs) {
+      try {
+        liveWs.close();
+      } catch {}
+      liveWs = null;
+    }
+    const btn = $("voice-assistant-btn");
+    const lbl = $("voice-assistant-label");
+    if (btn) {
+      btn.classList.remove("recording");
+      btn.disabled = false;
+    }
+    if (lbl) lbl.textContent = "Voice Assistant";
   }
 
   async function toggleVoiceAssistant() {
-    const btn = $("voice-assistant-btn");
-    const lbl = $("voice-assistant-label");
-
-    if (assistantRecorder && assistantRecorder.state === "recording") {
-      assistantRecorder.stop();
+    if (liveWs) {
+      stopLiveAssistant();
       return;
     }
 
@@ -1539,66 +1614,101 @@
     }
 
     showError("app-error", "");
-    stopSpeaking();
+    const btn = $("voice-assistant-btn");
+    const lbl = $("voice-assistant-label");
+    btn.disabled = true;
+    lbl.textContent = "Connecting...";
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
-      assistantChunks = [];
-      assistantRecorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      liveMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      });
 
-      assistantRecorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) assistantChunks.push(ev.data);
-      };
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const qs = state.activeClaim?.claim_id
+        ? `?claim_id=${encodeURIComponent(state.activeClaim.claim_id)}`
+        : "";
+      const ws = new WebSocket(`${proto}//${location.host}/api/assistant/live${qs}`);
+      ws.binaryType = "arraybuffer";
+      liveWs = ws;
+      liveInText = "";
+      liveOutText = "";
 
-      assistantRecorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        btn.classList.remove("recording");
-        btn.disabled = true;
-        lbl.textContent = "Thinking...";
+      const scopeTag = state.activeClaim?.claim_id
+        ? `${state.activeClaim.claim_id} + Queue`
+        : "All Claims";
+
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          schedulePcm24k(ev.data);
+          return;
+        }
+        let msg = null;
         try {
-          const blobType = assistantRecorder.mimeType || "audio/webm";
-          const blob = new Blob(assistantChunks, { type: blobType });
-          const fd = new FormData();
-          fd.append("audio", blob, "question.webm");
-          if (state.activeClaim?.claim_id) {
-            fd.append("claim_id", state.activeClaim.claim_id);
-          }
-          const res = await api("/api/assistant/voice", { method: "POST", body: fd });
-          const scopeTag = state.activeClaim?.claim_id
-            ? `${state.activeClaim.claim_id} + Queue`
-            : "All Claims";
-          $("assistant-question").textContent = `Asked (${scopeTag}): "${res.transcript}"`;
-          $("assistant-answer").textContent = res.answer;
-          $("assistant-panel").classList.remove("hidden");
-          speakAssistantReply(res.answer);
-        } catch (err) {
-          showError("app-error", err.message);
-        } finally {
-          lbl.textContent = "Voice Assistant";
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (msg.type === "ready") {
           btn.disabled = false;
-          assistantRecorder = null;
-          assistantChunks = [];
+          btn.classList.add("recording");
+          lbl.textContent = "Live · Stop";
+          $("assistant-question").textContent = `Live Voice (${scopeTag}) — speak your question...`;
+          $("assistant-answer").textContent = "";
+          $("assistant-panel").classList.remove("hidden");
+
+          liveMicCtx = new (window.AudioContext || window.webkitAudioContext)();
+          const source = liveMicCtx.createMediaStreamSource(liveMicStream);
+          liveMicProcessor = liveMicCtx.createScriptProcessor(4096, 1, 1);
+          liveMicProcessor.onaudioprocess = (e) => {
+            if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+              const pcm = downsampleTo16kPcm(
+                e.inputBuffer.getChannelData(0),
+                liveMicCtx.sampleRate
+              );
+              liveWs.send(pcm);
+            }
+          };
+          source.connect(liveMicProcessor);
+          liveMicProcessor.connect(liveMicCtx.destination);
+        } else if (msg.type === "interrupted") {
+          clearLivePlayback();
+          liveOutText = "";
+        } else if (msg.type === "input_transcript") {
+          liveInText = (liveInText + " " + msg.text).trim();
+          $("assistant-question").textContent = `You (${scopeTag}): "${liveInText}"`;
+        } else if (msg.type === "output_transcript") {
+          liveOutText = (liveOutText + msg.text).trim();
+          $("assistant-answer").textContent = liveOutText;
+        } else if (msg.type === "turn_complete") {
+          liveInText = "";
+        } else if (msg.type === "error") {
+          showError("app-error", msg.message || "Live Voice Assistant error.");
+          stopLiveAssistant();
         }
       };
 
-      assistantRecorder.start();
-      btn.classList.add("recording");
-      lbl.textContent = "Listening...";
+      ws.onerror = () => {
+        showError("app-error", "Unable to connect to Live Voice Assistant.");
+        stopLiveAssistant();
+      };
+
+      ws.onclose = () => {
+        if (liveWs === ws) stopLiveAssistant();
+      };
     } catch {
       showError("app-error", "Microphone permission was denied or no microphone was found.");
+      stopLiveAssistant();
     }
   }
 
   $("voice-assistant-btn").addEventListener("click", toggleVoiceAssistant);
   $("assistant-stop-btn").addEventListener("click", () => {
-    stopSpeaking();
+    clearLivePlayback();
     $("assistant-stop-btn").classList.add("hidden");
   });
   $("assistant-close-btn").addEventListener("click", () => {
-    stopSpeaking();
-    $("assistant-stop-btn").classList.add("hidden");
+    stopLiveAssistant();
     $("assistant-panel").classList.add("hidden");
   });
 

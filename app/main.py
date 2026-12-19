@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -10,7 +11,18 @@ from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -866,25 +878,9 @@ async def create_voice_note(
     return {"note": note}
 
 
-@app.post("/api/assistant/voice")
-async def adjuster_voice_assistant(
-    audio: UploadFile = File(...),
-    claim_id: str | None = Form(default=None),
-    _reviewer: UserSession = Depends(require_reviewer),
-    settings: Settings = Depends(get_settings),
-    storage: StorageBackend = Depends(get_storage),
-    extractor: DocumentExtractor = Depends(get_extractor),
-):
-    raw_mime = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
-    if raw_mime not in ALLOWED_AUDIO_MIME_TYPES:
-        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{raw_mime}'.")
-
-    data = await audio.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
-    if len(data) > settings.max_file_size_bytes:
-        raise HTTPException(status_code=413, detail="Audio clip exceeds size limit.")
-
+def _build_adjuster_assistant_context(
+    storage: StorageBackend, active_claim_id: str | None
+) -> dict:
     summaries = storage.list_claims(limit=100)
     context_obj: dict = {
         "total_claims": len(summaries),
@@ -905,9 +901,8 @@ async def adjuster_voice_assistant(
         ],
     }
 
-    active_id = (claim_id or "").strip() or None
-    if active_id:
-        active = storage.get_claim(active_id)
+    if active_claim_id:
+        active = storage.get_claim(active_claim_id)
         if active is not None:
             pol = active.extracted.policy
             context_obj["currently_open_claim"] = {
@@ -978,6 +973,148 @@ async def adjuster_voice_assistant(
                     for m in active.medicine_matches
                 ],
             }
+    return context_obj
+
+
+@app.websocket("/api/assistant/live")
+async def adjuster_live_voice_assistant(websocket: WebSocket):
+    settings = get_settings()
+    token = websocket.cookies.get(COOKIE_NAME)
+    session = verify_session_token(token, settings.session_secret)
+    if session is None or session.role != "reviewer":
+        await websocket.close(code=4403, reason="Claims Adjuster authentication required.")
+        return
+
+    if not settings.gemini_api_key.strip():
+        await websocket.close(code=4503, reason="GEMINI_API_KEY is not configured.")
+        return
+
+    await websocket.accept()
+    active_id = (websocket.query_params.get("claim_id") or "").strip() or None
+    storage = get_storage()
+    context_json = json.dumps(
+        _build_adjuster_assistant_context(storage, active_id), separators=(",", ":")
+    )
+    system_prompt = (
+        "You are ClaimDesk Live Voice Assistant for a health insurance claims adjuster. "
+        "Answer spoken questions accurately, concisely (1-3 sentences), and conversationally "
+        "using ONLY the structured claims data below. Never invent claims, numbers, or rules.\n\n"
+        f"Structured Claim Data:\n{context_json}"
+    )
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=settings.gemini_api_key.strip(),
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+    live_config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=system_prompt,
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+    )
+
+    logger.info(
+        "action=live_assistant_connect model=%s claim_id=%s",
+        settings.gemini_live_model,
+        active_id or "all",
+    )
+    try:
+        async with client.aio.live.connect(
+            model=settings.gemini_live_model, config=live_config
+        ) as live_session:
+            await websocket.send_json({"type": "ready"})
+
+            async def browser_to_gemini():
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("bytes"):
+                            await live_session.send_realtime_input(
+                                audio=types.Blob(
+                                    data=msg["bytes"], mime_type="audio/pcm;rate=16000"
+                                )
+                            )
+                        elif msg.get("text"):
+                            data = json.loads(msg["text"])
+                            if data.get("type") == "audio_stream_end":
+                                await live_session.send_realtime_input(audio_stream_end=True)
+                except WebSocketDisconnect:
+                    pass
+
+            async def gemini_to_browser():
+                async for response in live_session.receive():
+                    sc = getattr(response, "server_content", None)
+                    if not sc:
+                        continue
+                    if getattr(sc, "interrupted", False):
+                        await websocket.send_json({"type": "interrupted"})
+                    in_tr = getattr(sc, "input_transcription", None)
+                    if in_tr and getattr(in_tr, "text", None):
+                        await websocket.send_json(
+                            {"type": "input_transcript", "text": in_tr.text}
+                        )
+                    out_tr = getattr(sc, "output_transcription", None)
+                    if out_tr and getattr(out_tr, "text", None):
+                        await websocket.send_json(
+                            {"type": "output_transcript", "text": out_tr.text}
+                        )
+                    mt = getattr(sc, "model_turn", None)
+                    if mt and getattr(mt, "parts", None):
+                        for part in mt.parts:
+                            inline = getattr(part, "inline_data", None)
+                            if inline and getattr(inline, "data", None):
+                                await websocket.send_bytes(inline.data)
+                    if getattr(sc, "turn_complete", False):
+                        await websocket.send_json({"type": "turn_complete"})
+
+            t_in = asyncio.create_task(browser_to_gemini())
+            t_out = asyncio.create_task(gemini_to_browser())
+            done, pending = await asyncio.wait(
+                {t_in, t_out}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            for task in done:
+                exc = task.exception()
+                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    raise exc
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.exception("action=live_assistant_error model=%s", settings.gemini_live_model)
+        try:
+            await websocket.send_json({"type": "error", "message": str(exc)})
+            await websocket.close(code=1011)
+        except Exception:
+            pass
+
+
+@app.post("/api/assistant/voice")
+async def adjuster_voice_assistant(
+    audio: UploadFile = File(...),
+    claim_id: str | None = Form(default=None),
+    _reviewer: UserSession = Depends(require_reviewer),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage),
+    extractor: DocumentExtractor = Depends(get_extractor),
+):
+    raw_mime = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
+    if raw_mime not in ALLOWED_AUDIO_MIME_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{raw_mime}'.")
+
+    data = await audio.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
+    if len(data) > settings.max_file_size_bytes:
+        raise HTTPException(status_code=413, detail="Audio clip exceeds size limit.")
+
+    active_id = (claim_id or "").strip() or None
+    context_obj = _build_adjuster_assistant_context(storage, active_id)
 
     try:
         reply = await extractor.answer_voice_query(
