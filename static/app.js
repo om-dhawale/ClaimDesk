@@ -1600,6 +1600,8 @@
       btn.disabled = false;
     }
     if (lbl) lbl.textContent = "Voice Assistant";
+    const panel = $("assistant-panel");
+    if (panel) panel.classList.add("hidden");
   }
 
   async function toggleVoiceAssistant() {
