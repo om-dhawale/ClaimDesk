@@ -82,6 +82,24 @@ Rules:
 """.strip()
 
 
+_VOICE_ASSISTANT_PROMPT = """
+You are ClaimDesk Voice Assistant for a health insurance claims adjuster.
+Listen to the adjuster's spoken question and answer it accurately using ONLY the
+provided structured claim data (queue summary and, if open, the active claim details).
+Rules:
+- Be concise, direct, and conversational (2-4 sentences max, suitable to be read aloud).
+- Never invent claims, amounts, policy terms, or dates not present in the provided data.
+- If the answer is not in the data, say so briefly.
+- Return JSON with `transcript` (short clean transcription of what the adjuster asked)
+  and `answer` (your concise spoken-ready answer).
+""".strip()
+
+
+class VoiceAssistantReply(BaseModel):
+    transcript: str
+    answer: str
+
+
 @dataclass
 class SegregatedFile:
     filename: str
@@ -255,3 +273,37 @@ class DocumentExtractor:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.info("claim_id=%s action=voice_note elapsed_ms=%d", claim_id, elapsed_ms)
         return text
+
+    def _voice_assistant_sync(
+        self, data: bytes, mime_type: str, context_json: str
+    ) -> VoiceAssistantReply:
+        from google.genai import types
+
+        client = self._get_client()
+        prompt = f"{_VOICE_ASSISTANT_PROMPT}\n\nStructured Claim Data:\n{context_json}"
+        response = client.models.generate_content(
+            model=self.settings.gemini_model,
+            contents=[
+                types.Part.from_bytes(data=data, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=VoiceAssistantReply,
+                temperature=0.1,
+            ),
+        )
+        return VoiceAssistantReply.model_validate_json(response.text)
+
+    async def answer_voice_query(
+        self, *, data: bytes, mime_type: str, context_json: str, claim_id: str | None = None
+    ) -> VoiceAssistantReply:
+        started = time.perf_counter()
+        reply = await asyncio.to_thread(self._voice_assistant_sync, data, mime_type, context_json)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.info(
+            "action=voice_assistant claim_id=%s elapsed_ms=%d",
+            claim_id or "all",
+            elapsed_ms,
+        )
+        return reply

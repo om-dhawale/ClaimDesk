@@ -18,6 +18,15 @@
         <span class="brand-title">ClaimDesk</span>
       </div>
       <div class="topbar-actions">
+        <button type="button" id="voice-assistant-btn" class="btn btn-secondary btn-sm hidden" title="Ask Voice Assistant about all claims or the open claim">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="23"/>
+            <line x1="8" y1="23" x2="16" y2="23"/>
+          </svg>
+          <span id="voice-assistant-label">Voice Assistant</span>
+        </button>
         <span id="user-pill" class="pill hidden"></span>
         <button type="button" id="logout-btn" class="btn btn-ghost btn-sm hidden">Sign Out</button>
       </div>
@@ -96,9 +105,19 @@
       </div>
     </section>
 
-    <!-- Global App Error & Background Upload Status -->
+    <!-- Global App Error, Background Upload Status & Voice Assistant Reply -->
     <div id="app-error" class="alert alert-error hidden" role="alert"></div>
     <div id="upload-jobs" class="upload-jobs hidden" aria-live="polite"></div>
+    <div id="assistant-panel" class="assistant-panel hidden" aria-live="polite">
+      <div class="assistant-panel-body">
+        <div id="assistant-question" class="assistant-question"></div>
+        <p id="assistant-answer" class="assistant-answer"></p>
+      </div>
+      <div class="assistant-panel-actions">
+        <button type="button" id="assistant-stop-btn" class="btn btn-ghost btn-sm hidden">Stop Audio</button>
+        <button type="button" id="assistant-close-btn" class="file-remove" aria-label="Dismiss">&times;</button>
+      </div>
+    </div>
 
     <!-- Customer Dashboard -->
     <section id="customer-view" class="hidden">

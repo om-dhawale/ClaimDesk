@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -862,6 +863,137 @@ async def create_voice_note(
         raise HTTPException(status_code=502, detail="Failed to transcribe voice note.") from exc
 
     return {"note": note}
+
+
+@app.post("/api/assistant/voice")
+async def adjuster_voice_assistant(
+    audio: UploadFile = File(...),
+    claim_id: str | None = Form(default=None),
+    _reviewer: UserSession = Depends(require_reviewer),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage),
+    extractor: DocumentExtractor = Depends(get_extractor),
+):
+    raw_mime = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
+    if raw_mime not in ALLOWED_AUDIO_MIME_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{raw_mime}'.")
+
+    data = await audio.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
+    if len(data) > settings.max_file_size_bytes:
+        raise HTTPException(status_code=413, detail="Audio clip exceeds size limit.")
+
+    summaries = storage.list_claims(limit=100)
+    context_obj: dict = {
+        "total_claims": len(summaries),
+        "claims_queue": [
+            {
+                "claim_id": s.claim_id,
+                "customer_name": s.customer_name,
+                "policy_number": s.policy_number,
+                "triage_verdict": s.verdict,
+                "adjuster_status": s.adjuster_status,
+                "final_decision": s.final_verdict,
+                "payout": str(s.final_payout),
+                "currency": s.currency,
+                "doc_counts": s.doc_counts,
+                "created_at": s.created_at.strftime("%Y-%m-%d"),
+            }
+            for s in summaries
+        ],
+    }
+
+    active_id = (claim_id or "").strip() or None
+    if active_id:
+        active = storage.get_claim(active_id)
+        if active is not None:
+            pol = active.extracted.policy
+            context_obj["currently_open_claim"] = {
+                "claim_id": active.claim_id,
+                "customer_name": active.customer_name,
+                "policy": {
+                    "policy_number": pol.policy_number.value,
+                    "insured_name": pol.insured_name.value,
+                    "start_date": pol.policy_start_date.value,
+                    "end_date": pol.policy_end_date.value,
+                    "waiting_period_days": pol.waiting_period_days.value,
+                    "opd_covered": pol.opd_covered.value,
+                    "copay_percentage": (
+                        str(pol.copay_percentage.value)
+                        if pol.copay_percentage.value is not None
+                        else None
+                    ),
+                    "opd_sublimit": (
+                        str(pol.opd_sublimit.value)
+                        if pol.opd_sublimit.value is not None
+                        else None
+                    ),
+                    "currency": pol.currency.value,
+                },
+                "payout": {
+                    "total_billed": str(active.payout.total_billed),
+                    "excluded": str(active.payout.excluded_non_covered),
+                    "eligible": str(active.payout.eligible_amount),
+                    "copay_deducted": str(active.payout.copay_deducted),
+                    "final_payout": str(active.payout.final_payout),
+                    "currency": active.payout.currency,
+                },
+                "duplicate_invoice_alerts": active.duplicate_invoice_alerts,
+                "triage_verdict": active.verdict,
+                "adjuster_decision": (
+                    {
+                        "final_verdict": active.adjuster_decision.final_verdict,
+                        "approved_payout": (
+                            str(active.adjuster_decision.approved_payout)
+                            if active.adjuster_decision.approved_payout is not None
+                            else None
+                        ),
+                        "note": active.adjuster_decision.note,
+                    }
+                    if active.adjuster_decision
+                    else None
+                ),
+                "rule_results": [
+                    {
+                        "rule": r.name,
+                        "outcome": r.outcome,
+                        "summary": r.summary,
+                        "details": r.details,
+                    }
+                    for r in active.rule_results
+                ],
+                "medicine_matches": [
+                    {
+                        "billed_item": m.billed_item,
+                        "prescribed_item": m.prescribed_item,
+                        "billed_qty": str(m.billed_qty) if m.billed_qty is not None else None,
+                        "prescribed_qty": (
+                            str(m.prescribed_qty) if m.prescribed_qty is not None else None
+                        ),
+                        "match_type": m.match_type,
+                        "reason": m.reason,
+                    }
+                    for m in active.medicine_matches
+                ],
+            }
+
+    try:
+        reply = await extractor.answer_voice_query(
+            data=data,
+            mime_type=raw_mime,
+            context_json=json.dumps(context_obj, separators=(",", ":")),
+            claim_id=active_id,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("action=voice_assistant_failed claim_id=%s", active_id or "all")
+        raise HTTPException(
+            status_code=502, detail="Voice assistant failed to process your question."
+        ) from exc
+
+    return {"transcript": reply.transcript, "answer": reply.answer}
 
 
 @app.patch("/api/claims/{claim_id}/decision", response_model=ClaimRecord)

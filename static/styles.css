@@ -1415,6 +1415,53 @@ input:focus, select:focus {
   50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
 }
 
+#voice-assistant-btn.recording {
+  background: #fee2e2;
+  border-color: #fecaca;
+  color: #dc2626;
+  animation: mic-pulse 1.1s ease-in-out infinite;
+}
+
+.assistant-panel {
+  margin-bottom: 18px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-left: 4px solid var(--primary);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.assistant-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.assistant-question {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.assistant-answer {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.assistant-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .decision-btn-row {
   display: grid;
   grid-template-columns: 1fr 1.35fr 1fr;

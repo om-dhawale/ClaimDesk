@@ -213,6 +213,9 @@
     $("auth-view").classList.toggle("hidden", loggedIn);
     $("user-pill").classList.toggle("hidden", !loggedIn);
     $("logout-btn").classList.toggle("hidden", !loggedIn);
+    $("voice-assistant-btn").classList.toggle("hidden", !loggedIn || state.user?.role !== "reviewer");
+    $("assistant-panel").classList.add("hidden");
+    stopSpeaking();
     $("customer-view").classList.add("hidden");
     $("reviewer-queue-view").classList.add("hidden");
     $("reviewer-detail-view").classList.add("hidden");
@@ -1448,6 +1451,99 @@
   }
 
   $("voice-note-btn").addEventListener("click", toggleVoiceNote);
+
+  // Adjuster Voice Assistant (all claims + currently open claim)
+  let assistantRecorder = null;
+  let assistantChunks = [];
+
+  function speakAssistantReply(text) {
+    if (!("speechSynthesis" in window) || !text) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 1.0;
+    utter.onstart = () => $("assistant-stop-btn").classList.remove("hidden");
+    utter.onend = () => $("assistant-stop-btn").classList.add("hidden");
+    utter.onerror = () => $("assistant-stop-btn").classList.add("hidden");
+    window.speechSynthesis.speak(utter);
+  }
+
+  async function toggleVoiceAssistant() {
+    const btn = $("voice-assistant-btn");
+    const lbl = $("voice-assistant-label");
+
+    if (assistantRecorder && assistantRecorder.state === "recording") {
+      assistantRecorder.stop();
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showError("app-error", "Microphone recording is not supported in this browser.");
+      return;
+    }
+
+    showError("app-error", "");
+    stopSpeaking();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      assistantChunks = [];
+      assistantRecorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      assistantRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) assistantChunks.push(ev.data);
+      };
+
+      assistantRecorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        btn.classList.remove("recording");
+        btn.disabled = true;
+        lbl.textContent = "Thinking...";
+        try {
+          const blobType = assistantRecorder.mimeType || "audio/webm";
+          const blob = new Blob(assistantChunks, { type: blobType });
+          const fd = new FormData();
+          fd.append("audio", blob, "question.webm");
+          if (state.activeClaim?.claim_id) {
+            fd.append("claim_id", state.activeClaim.claim_id);
+          }
+          const res = await api("/api/assistant/voice", { method: "POST", body: fd });
+          const scopeTag = state.activeClaim?.claim_id
+            ? `${state.activeClaim.claim_id} + Queue`
+            : "All Claims";
+          $("assistant-question").textContent = `Asked (${scopeTag}): "${res.transcript}"`;
+          $("assistant-answer").textContent = res.answer;
+          $("assistant-panel").classList.remove("hidden");
+          speakAssistantReply(res.answer);
+        } catch (err) {
+          showError("app-error", err.message);
+        } finally {
+          lbl.textContent = "Voice Assistant";
+          btn.disabled = false;
+          assistantRecorder = null;
+          assistantChunks = [];
+        }
+      };
+
+      assistantRecorder.start();
+      btn.classList.add("recording");
+      lbl.textContent = "Listening...";
+    } catch {
+      showError("app-error", "Microphone permission was denied or no microphone was found.");
+    }
+  }
+
+  $("voice-assistant-btn").addEventListener("click", toggleVoiceAssistant);
+  $("assistant-stop-btn").addEventListener("click", () => {
+    stopSpeaking();
+    $("assistant-stop-btn").classList.add("hidden");
+  });
+  $("assistant-close-btn").addEventListener("click", () => {
+    stopSpeaking();
+    $("assistant-stop-btn").classList.add("hidden");
+    $("assistant-panel").classList.add("hidden");
+  });
 
   $("open-policy-modal-btn").addEventListener("click", () => {
     $("policy-form").reset();
