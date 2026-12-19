@@ -850,39 +850,64 @@
       )
       .join("");
 
+    // Incomplete packet notice (avoids 6 repetitive open rule cards when Rx or Bill is missing)
+    const rxCount = (claim.extracted?.prescriptions || []).length;
+    const billCount = (claim.extracted?.bills || []).length;
+    const otherDocs = Object.values(claim.documents || {}).filter((d) => d.category === "other");
+    const incompletePacket = rxCount === 0 || billCount === 0;
+
+    let packetBannerHtml = "";
+    if (incompletePacket) {
+      const missingParts = [];
+      if (rxCount === 0) missingParts.push("Doctor's Prescription");
+      if (billCount === 0) missingParts.push("Pharmacy / Clinic Bill");
+      const otherNote = otherDocs.length
+        ? ` Unrecognized file(s): ${otherDocs.map((d) => d.filename).join(", ")}.`
+        : "";
+      packetBannerHtml = `
+        <div class="packet-warning">
+          <strong>Incomplete Claim Packet</strong>
+          <p>Missing: ${esc(missingParts.join(" and "))}.${esc(otherNote)} Request the missing document(s) from the policyholder.</p>
+        </div>
+      `;
+    }
+
     // 6 Rule Checks
-    $("rules-list").innerHTML = (claim.rule_results || [])
-      .map((r) => {
-        const seen = new Set();
-        const findings = [];
-        for (const raw of [r.summary, ...(r.details || [])]) {
-          const text = (raw || "").trim();
-          const norm = text.replace(/\.$/, "").toLowerCase();
-          if (text && !seen.has(norm)) {
-            seen.add(norm);
-            findings.push(text);
+    $("rules-list").innerHTML =
+      packetBannerHtml +
+      (claim.rule_results || [])
+        .map((r) => {
+          const seen = new Set();
+          const findings = [];
+          for (const raw of [r.summary, ...(r.details || [])]) {
+            const text = (raw || "").trim();
+            const norm = text.replace(/\.$/, "").toLowerCase();
+            if (text && !seen.has(norm)) {
+              seen.add(norm);
+              findings.push(text);
+            }
           }
-        }
-        const findingsHtml =
-          findings.length > 1
-            ? `<ul class="rule-findings">${findings.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`
-            : `<p class="rule-summary">${esc(findings[0] || "")}</p>`;
-        const evidenceHtml = renderEvidenceDrawer(claim, r.citations);
-        const openAttr = r.outcome === "PASS" ? "" : "open";
-        return `
-          <details class="rule-card" ${openAttr}>
-            <summary>
-              <span>${r.rule_number}. ${esc(r.name)}</span>
-              <span class="${outcomeBadgeClass(r.outcome)}">${esc(r.outcome)}</span>
-            </summary>
-            <div class="rule-body">
-              ${findingsHtml}
-              ${evidenceHtml}
-            </div>
-          </details>
-        `;
-      })
-      .join("");
+          const findingsHtml =
+            findings.length > 1
+              ? `<ul class="rule-findings">${findings.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`
+              : `<p class="rule-summary">${esc(findings[0] || "")}</p>`;
+          const evidenceHtml = renderEvidenceDrawer(claim, r.citations);
+          const openAttr =
+            r.outcome === "PASS" || (incompletePacket && r.outcome === "NEEDS_INFO") ? "" : "open";
+          return `
+            <details class="rule-card" ${openAttr}>
+              <summary>
+                <span>${r.rule_number}. ${esc(r.name)}</span>
+                <span class="${outcomeBadgeClass(r.outcome)}">${esc(r.outcome)}</span>
+              </summary>
+              <div class="rule-body">
+                ${findingsHtml}
+                ${evidenceHtml}
+              </div>
+            </details>
+          `;
+        })
+        .join("");
 
     // Adjuster Decision
     const dec = claim.adjuster_decision;

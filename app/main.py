@@ -204,11 +204,57 @@ def _to_customer_claim_summary(claim: ClaimRecord) -> CustomerClaimSummary:
     note = (claim.adjuster_decision.note or "").strip() or None
     flagged: list[str] = []
     if final_verdict == "Request More Info":
-        flagged = [
-            f"{r.name}: {r.summary}"
-            for r in claim.rule_results
-            if r.outcome == "NEEDS_INFO"
-        ]
+        has_rx = doc_counts.get("prescription", 0) > 0
+        has_bill = doc_counts.get("bill", 0) > 0
+        other_files = [m.filename for m in claim.documents.values() if m.category == "other"]
+
+        if not has_rx and not has_bill:
+            flagged.append(
+                "No valid prescription or bill was detected. Please upload a doctor's prescription "
+                "and an itemized pharmacy or clinic bill."
+            )
+        else:
+            if not has_rx:
+                flagged.append(
+                    "Missing doctor's prescription — please upload a signed prescription."
+                )
+            if not has_bill:
+                flagged.append(
+                    "Missing pharmacy or clinic bill — please upload an itemized bill/invoice."
+                )
+
+        if other_files and (not has_rx or not has_bill):
+            flagged.append(
+                f"Unrecognized file(s) uploaded: {', '.join(other_files)}."
+            )
+
+        # Only surface individual field-level rule findings when both doc types exist
+        # (or for rules unaffected by the missing document type).
+        skip_rules: set[str] = set()
+        if not has_bill:
+            skip_rules.update(
+                {
+                    "policy_waiting_period",
+                    "bill_math",
+                    "date_alignment",
+                    "medicine_match",
+                    "mandatory_details",
+                    "payout_math",
+                }
+            )
+        if not has_rx:
+            skip_rules.update({"date_alignment", "medicine_match", "mandatory_details"})
+
+        for r in claim.rule_results:
+            if r.outcome != "NEEDS_INFO" or r.rule_id in skip_rules:
+                continue
+            seen_local: set[str] = set()
+            for raw in [r.summary, *r.details]:
+                txt = raw.strip()
+                norm = txt.rstrip(".").lower()
+                if txt and norm not in seen_local:
+                    seen_local.add(norm)
+                    flagged.append(txt)
     return CustomerClaimSummary(
         claim_id=claim.claim_id,
         policy_id=claim.policy_id,

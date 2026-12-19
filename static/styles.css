@@ -1121,6 +1121,26 @@ input:focus, select:focus {
   gap: 8px;
 }
 
+.packet-warning {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--info-bg);
+  border: 1px solid var(--info-bd);
+  border-left: 4px solid #d97706;
+  color: var(--info-fg);
+  font-size: 0.86rem;
+}
+
+.packet-warning strong {
+  display: block;
+  margin-bottom: 3px;
+}
+
+.packet-warning p {
+  margin: 0;
+  color: var(--text);
+}
+
 .rule-card {
   border: 1px solid var(--border);
   border-radius: 8px;
