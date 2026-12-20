@@ -1674,7 +1674,9 @@
               $("queue-search").value = "";
             } else {
               if (msg.status) state.queueStatus = msg.status;
-              if (typeof msg.verdict === "string") state.queueVerdict = msg.verdict;
+              if (typeof msg.verdict === "string") {
+                state.queueVerdict = msg.verdict === "all" ? "" : msg.verdict;
+              }
               if (typeof msg.search === "string") {
                 state.queueSearch = msg.search;
                 $("queue-search").value = msg.search;

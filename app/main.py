@@ -1112,12 +1112,12 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                             "verdict": types.Schema(
                                 type=types.Type.STRING,
                                 enum=[
-                                    "",
+                                    "all",
                                     "Fast-Track Approve",
                                     "Request More Info",
                                     "Escalate to Adjuster",
                                 ],
-                                description="Triage verdict filter (use 'Escalate to Adjuster' for Flagged)",
+                                description="Triage verdict filter (use 'Escalate to Adjuster' for Flagged, 'all' to clear verdict filter)",
                             ),
                             "search": types.Schema(
                                 type=types.Type.STRING,
