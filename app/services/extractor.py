@@ -8,10 +8,8 @@ check waiting periods, or assign triage verdicts.
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import time
-import wave
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -21,10 +19,12 @@ from app.config import Settings
 from app.models import (
     BillExtraction,
     ClaimDocCategory,
+    DocumentAuthenticity,
     DocumentClassification,
     PolicyExtraction,
     PrescriptionExtraction,
 )
+from app.services.forensics import inspect_file_metadata
 
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -72,34 +72,25 @@ Rules:
 """.strip()
 
 
-_VOICE_NOTE_PROMPT = """
-You are assisting a health insurance claims adjuster.
-Listen to the adjuster's short voice recording and turn it into a clear, polite,
-concise 1-2 sentence message addressed to the policyholder explaining the decision
-or requested information.
+_AUTHENTICITY_PROMPT = """
+Inspect this outpatient medical claim document (prescription or bill) for signs of
+visual tampering, forgery, or digital editing.
+Look specifically for:
+- Mismatched fonts, font sizes, ink color, or misaligned baselines on key fields (especially
+  Grand Total, line totals, quantities, invoice number, or dates).
+- Visible whiteout rectangles, background color patches, cut-and-paste boxes, or blurred
+  overlays covering original text.
+- Obvious template placeholders or digitally pasted/duplicated stamps or signatures.
+
 Rules:
-- Preserve all specific facts, medicine names, amounts, or reasons the adjuster stated.
-- Do NOT invent new reasons, numbers, or policy rules that the adjuster did not say.
-- Return plain text only (no markdown, no quotes, no preamble).
+- Be conservative: normal clean printed PDFs or ordinary clinic/pharmacy receipts with
+  consistent typography MUST return risk_level="low" with signals=[].
+- Return risk_level="medium" if there are subtle suspicious visual inconsistencies worth
+  a human adjuster double-checking.
+- Return risk_level="high" ONLY when there are clear, concrete signs of visual tampering
+  or overlaid/altered text.
+- Return concise, factual bullet strings in `signals` and a 1-sentence `summary`.
 """.strip()
-
-
-_VOICE_ASSISTANT_PROMPT = """
-You are ClaimDesk Voice Assistant for a health insurance claims adjuster.
-Listen to the adjuster's spoken question and answer it accurately using ONLY the
-provided structured claim data (queue summary and, if open, the active claim details).
-Rules:
-- Be concise, direct, and conversational (2-4 sentences max, suitable to be read aloud).
-- Never invent claims, amounts, policy terms, or dates not present in the provided data.
-- If the answer is not in the data, say so briefly.
-- Return JSON with `transcript` (short clean transcription of what the adjuster asked)
-  and `answer` (your concise spoken-ready answer).
-""".strip()
-
-
-class VoiceAssistantReply(BaseModel):
-    transcript: str
-    answer: str
 
 
 @dataclass
@@ -110,13 +101,13 @@ class SegregatedFile:
     category: ClaimDocCategory
     reason: str
     extraction: PrescriptionExtraction | BillExtraction | None = None
+    authenticity: DocumentAuthenticity | None = None
 
 
 class DocumentExtractor:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client = None
-        self._tts_client = None
 
     @property
     def configured(self) -> bool:
@@ -205,9 +196,11 @@ class DocumentExtractor:
             for (filename, mime_type, data), cls in zip(files, classifications)
         ]
 
-        # Step 2: Parallel structured extraction for classified prescriptions & bills
+        # Step 2: Parallel structured extraction + visual authenticity check
         extract_indices: list[int] = []
         extract_tasks = []
+        auth_indices: list[int] = []
+        auth_tasks = []
         for idx, item in enumerate(segregated):
             if item.category == "prescription":
                 extract_indices.append(idx)
@@ -218,6 +211,16 @@ class DocumentExtractor:
                         item.mime_type,
                         _PRESCRIPTION_PROMPT,
                         PrescriptionExtraction,
+                    )
+                )
+                auth_indices.append(idx)
+                auth_tasks.append(
+                    asyncio.to_thread(
+                        self._call_structured,
+                        item.data,
+                        item.mime_type,
+                        _AUTHENTICITY_PROMPT,
+                        DocumentAuthenticity,
                     )
                 )
             elif item.category == "bill":
@@ -231,11 +234,41 @@ class DocumentExtractor:
                         BillExtraction,
                     )
                 )
+                auth_indices.append(idx)
+                auth_tasks.append(
+                    asyncio.to_thread(
+                        self._call_structured,
+                        item.data,
+                        item.mime_type,
+                        _AUTHENTICITY_PROMPT,
+                        DocumentAuthenticity,
+                    )
+                )
 
-        if extract_tasks:
-            extractions = await asyncio.gather(*extract_tasks)
-            for idx, extracted in zip(extract_indices, extractions):
+        if extract_tasks or auth_tasks:
+            all_results = await asyncio.gather(*extract_tasks, *auth_tasks)
+            ext_results = all_results[: len(extract_tasks)]
+            auth_results = all_results[len(extract_tasks) :]
+            for idx, extracted in zip(extract_indices, ext_results):
                 segregated[idx].extraction = extracted
+            for idx, auth in zip(auth_indices, auth_results):
+                meta_signals = inspect_file_metadata(
+                    segregated[idx].data, segregated[idx].mime_type
+                )
+                combined_signals = list(meta_signals) + list(auth.signals or [])
+                risk = auth.risk_level
+                if meta_signals and risk == "low":
+                    risk = "high" if len(meta_signals) >= 2 else "medium"
+                elif meta_signals and risk == "medium":
+                    risk = "high"
+                summary = auth.summary.strip()
+                if not summary and combined_signals:
+                    summary = combined_signals[0]
+                segregated[idx].authenticity = DocumentAuthenticity(
+                    risk_level=risk,
+                    signals=combined_signals,
+                    summary=summary,
+                )
 
         rx_count = sum(1 for s in segregated if s.category == "prescription")
         bill_count = sum(1 for s in segregated if s.category == "bill")
@@ -250,129 +283,3 @@ class DocumentExtractor:
             elapsed_ms,
         )
         return segregated
-
-    def _transcribe_voice_sync(self, data: bytes, mime_type: str, context: str) -> str:
-        from google.genai import types
-
-        client = self._get_client()
-        prompt = _VOICE_NOTE_PROMPT
-        if context:
-            prompt = f"{_VOICE_NOTE_PROMPT}\n\nClaim context (for spelling reference only):\n{context}"
-        response = client.models.generate_content(
-            model=self.settings.gemini_model,
-            contents=[
-                types.Part.from_bytes(data=data, mime_type=mime_type),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(temperature=0.1),
-        )
-        return (response.text or "").strip()
-
-    async def transcribe_voice_note(
-        self, *, claim_id: str, data: bytes, mime_type: str, context: str = ""
-    ) -> str:
-        started = time.perf_counter()
-        text = await asyncio.to_thread(self._transcribe_voice_sync, data, mime_type, context)
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        logger.info("claim_id=%s action=voice_note elapsed_ms=%d", claim_id, elapsed_ms)
-        return text
-
-    def _voice_assistant_sync(
-        self, data: bytes, mime_type: str, context_json: str
-    ) -> VoiceAssistantReply:
-        from google.genai import types
-
-        client = self._get_client()
-        prompt = f"{_VOICE_ASSISTANT_PROMPT}\n\nStructured Claim Data:\n{context_json}"
-        response = client.models.generate_content(
-            model=self.settings.gemini_model,
-            contents=[
-                types.Part.from_bytes(data=data, mime_type=mime_type),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=VoiceAssistantReply,
-                temperature=0.1,
-            ),
-        )
-        return VoiceAssistantReply.model_validate_json(response.text)
-
-    async def answer_voice_query(
-        self, *, data: bytes, mime_type: str, context_json: str, claim_id: str | None = None
-    ) -> VoiceAssistantReply:
-        started = time.perf_counter()
-        reply = await asyncio.to_thread(self._voice_assistant_sync, data, mime_type, context_json)
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        logger.info(
-            "action=voice_assistant claim_id=%s elapsed_ms=%d",
-            claim_id or "all",
-            elapsed_ms,
-        )
-        return reply
-
-    def _get_tts_client(self):
-        if not self.configured:
-            raise RuntimeError("GEMINI_API_KEY is not configured.")
-        if self._tts_client is None:
-            from google import genai
-            from google.genai import types
-
-            self._tts_client = genai.Client(
-                api_key=self.settings.gemini_api_key.strip(),
-                http_options=types.HttpOptions(api_version="v1beta"),
-            )
-        return self._tts_client
-
-    def _synthesize_speech_sync(self, text: str) -> bytes:
-        from google.genai import types
-
-        tts_client = self._get_tts_client()
-        prompt = f"Read the following health claim update clearly and naturally:\n{text}"
-        try:
-            response = tts_client.models.generate_content(
-                model=self.settings.gemini_tts_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                voice_name=self.settings.gemini_tts_voice
-                            )
-                        )
-                    ),
-                ),
-            )
-        except Exception:
-            # Fallback if the endpoint rejects speech_config and uses the default voice
-            response = tts_client.models.generate_content(
-                model=self.settings.gemini_tts_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_modalities=["AUDIO"]),
-            )
-        parts = response.candidates[0].content.parts
-        audio_part = next(
-            (p for p in parts if getattr(p, "inline_data", None) and p.inline_data.data),
-            None,
-        )
-        if audio_part is None:
-            raise RuntimeError("Gemini TTS did not return audio data.")
-        raw_bytes = audio_part.inline_data.data
-        mime = (audio_part.inline_data.mime_type or "").lower()
-        if "wav" in mime:
-            return raw_bytes
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(24000)
-            wf.writeframes(raw_bytes)
-        return buf.getvalue()
-
-    async def synthesize_speech(self, text: str) -> bytes:
-        started = time.perf_counter()
-        wav_bytes = await asyncio.to_thread(self._synthesize_speech_sync, text)
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        logger.info("action=tts_synthesize bytes=%d elapsed_ms=%d", len(wav_bytes), elapsed_ms)
-        return wav_bytes

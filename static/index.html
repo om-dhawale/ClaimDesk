@@ -346,7 +346,10 @@
           <code id="detail-claim-id"></code>
           <span id="detail-policy-num" class="muted"></span>
         </div>
-        <span id="detail-verdict-badge" class="badge"></span>
+        <div class="detail-bar-left">
+          <button type="button" id="download-report-btn" class="btn btn-secondary btn-sm">Download Report</button>
+          <span id="detail-verdict-badge" class="badge"></span>
+        </div>
       </div>
 
       <div class="workbench">
@@ -369,6 +372,7 @@
         <!-- Right Pane: Triage & Decision -->
         <div class="card decision-pane">
           <div id="duplicate-alert-box" class="duplicate-alert hidden" role="alert"></div>
+          <div id="authenticity-alert-box" class="authenticity-alert hidden" role="alert"></div>
 
           <div class="section-block">
             <div class="section-head">
@@ -405,27 +409,18 @@
       </div>
     </section>
 
-    <!-- Adjuster Decision Note Modal (Request More Info / Reject) -->
+    <!-- Adjuster Decision Modal (Approve / Request More Info / Reject) -->
     <div id="decision-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal card">
         <div class="card-head">
-          <h2 id="decision-modal-title">Add Note</h2>
+          <h2 id="decision-modal-title">Confirm Decision</h2>
           <button type="button" class="btn btn-ghost btn-sm" data-close-modal="decision-modal">Close</button>
         </div>
         <form id="decision-modal-form" class="stack">
+          <p id="decision-modal-summary" class="muted hidden" style="margin: 0;"></p>
           <label class="field">
             <span id="decision-modal-label">Message for Policyholder</span>
-            <div class="note-input-wrap">
-              <input type="text" id="decision-note" placeholder="Enter message or reason..." />
-              <button type="button" id="voice-note-btn" class="mic-btn" title="Record voice note" aria-label="Record voice note">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-                  <line x1="12" y1="19" x2="12" y2="23"/>
-                  <line x1="8" y1="23" x2="16" y2="23"/>
-                </svg>
-              </button>
-            </div>
+            <textarea id="decision-note" rows="3" placeholder="Enter message or reason..."></textarea>
           </label>
           <div id="decision-modal-error" class="alert alert-error hidden" role="alert"></div>
           <div class="modal-actions">

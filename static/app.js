@@ -164,88 +164,6 @@
     $(id).classList.add("hidden");
   }
 
-  let activeAudio = null;
-  let activeAudioUrl = null;
-  const ttsBlobCache = new Map();
-
-  function stopSpeaking() {
-    if (activeAudio) {
-      activeAudio.onended = null;
-      activeAudio.onerror = null;
-      activeAudio.pause();
-      activeAudio.removeAttribute("src");
-      activeAudio = null;
-    }
-    if (activeAudioUrl) {
-      URL.revokeObjectURL(activeAudioUrl);
-      activeAudioUrl = null;
-    }
-    const stopBtn = $("assistant-stop-btn");
-    if (stopBtn) stopBtn.classList.add("hidden");
-  }
-
-  async function playTtsAudio(text, { onLoading, onPlay, onDone, onError } = {}) {
-    stopSpeaking();
-    try {
-      let blob = ttsBlobCache.get(text);
-      if (!blob) {
-        if (onLoading) onLoading();
-        const res = await fetch("/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
-        });
-        if (!res.ok) {
-          let msg = `Speech generation failed (${res.status})`;
-          try {
-            const j = await res.json();
-            if (j?.detail) msg = j.detail;
-          } catch {}
-          throw new Error(msg);
-        }
-        blob = await res.blob();
-        ttsBlobCache.set(text, blob);
-      }
-      activeAudioUrl = URL.createObjectURL(blob);
-      activeAudio = new Audio(activeAudioUrl);
-      activeAudio.onended = () => {
-        stopSpeaking();
-        if (onDone) onDone();
-      };
-      activeAudio.onerror = () => {
-        stopSpeaking();
-        if (onError) onError("Unable to play audio.");
-      };
-      if (onPlay) onPlay();
-      await activeAudio.play();
-    } catch (err) {
-      stopSpeaking();
-      if (onError) onError(err.message);
-    }
-  }
-
-  function buildSpokenClaimSummary(claim) {
-    const parts = [`Claim ${claim.claim_id}`];
-    if (claim.policy_number) parts.push(`under policy ${claim.policy_number}`);
-    if (claim.status_label !== "Final Decision") {
-      parts.push("is currently under review by a claims adjuster.");
-    } else if (claim.verdict === "Approved" || claim.verdict === "Fast-Track Approve") {
-      const payout = fmtMoney(claim.final_payout, claim.currency);
-      parts.push(`has been approved for a payout of ${payout}.`);
-    } else if (claim.verdict === "Request More Info") {
-      parts.push("requires additional information.");
-      if (claim.missing_or_flagged_items?.length) {
-        parts.push(claim.missing_or_flagged_items.join(" "));
-      }
-    } else if (claim.verdict === "Rejected") {
-      parts.push("was not approved.");
-    }
-    if (claim.adjuster_note) {
-      parts.push(`Adjuster note: ${claim.adjuster_note}`);
-    }
-    return parts.join(" ");
-  }
-
   function docCountsText(counts) {
     if (!counts) return "";
     const parts = [];
@@ -267,7 +185,7 @@
     $("logout-btn").classList.toggle("hidden", !loggedIn);
     $("voice-assistant-btn").classList.toggle("hidden", !loggedIn || state.user?.role !== "reviewer");
     $("assistant-panel").classList.add("hidden");
-    stopSpeaking();
+    stopLiveAssistant();
     $("customer-view").classList.add("hidden");
     $("reviewer-queue-view").classList.add("hidden");
     $("reviewer-detail-view").classList.add("hidden");
@@ -732,7 +650,13 @@
       .join("");
   }
 
-  async function openClaimDetail(claimId) {
+  function notifyLiveContext(claimId) {
+    if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+      liveWs.send(JSON.stringify({ type: "context_update", claim_id: claimId || "" }));
+    }
+  }
+
+  async function openClaimDetail(claimId, { notifyLive = true } = {}) {
     try {
       showError("app-error", "");
       const claim = await api(`/api/claims/${encodeURIComponent(claimId)}`);
@@ -740,6 +664,7 @@
       $("reviewer-queue-view").classList.add("hidden");
       $("reviewer-detail-view").classList.remove("hidden");
       renderClaimDetail(claim);
+      if (notifyLive) notifyLiveContext(claim.claim_id);
     } catch (err) {
       showError("app-error", err.message);
     }
@@ -899,15 +824,21 @@
       (bill.line_items || []).forEach((li, lIdx) => {
         const desc = li.description?.value || "[Illegible item]";
         const qty = li.quantity?.status === "found" && li.quantity?.value != null ? Number(li.quantity.value) : null;
+        const unitPrice =
+          li.unit_price?.status === "found" && li.unit_price?.value != null
+            ? Number(li.unit_price.value)
+            : null;
         const amount =
           li.line_total?.status === "found" && li.line_total?.value != null
             ? Number(li.line_total.value)
             : 0;
+        const effectiveUnit =
+          unitPrice != null ? unitPrice : qty && qty > 0 ? amount / qty : null;
 
         let status = "Covered";
         let statusCls = "badge badge-approve";
         let included = true;
-        let qtyText = qty != null ? String(qty) : "—";
+        let rxQty = null;
 
         if (li.item_type === "medicine") {
           const m = matches[matchCursor] || null;
@@ -932,9 +863,9 @@
             status = "Over-Qty";
             statusCls = "badge badge-escalate";
             included = false;
-            qtyText = `${m.billed_qty} / ${m.prescribed_qty} Rx`;
+            rxQty = Number(m.prescribed_qty);
           } else if (m.prescribed_qty != null) {
-            qtyText = `${m.billed_qty ?? qty ?? "—"} / ${m.prescribed_qty} Rx`;
+            rxQty = Number(m.prescribed_qty);
             if (m.billed_qty != null && Number(m.billed_qty) < Number(m.prescribed_qty)) {
               status = "Partial Fill";
             }
@@ -955,7 +886,11 @@
           billLabel,
           desc,
           itemType: li.item_type,
-          qtyText,
+          billedQty: qty,
+          rxQty,
+          unitPrice: effectiveUnit,
+          approvedQty: qty,
+          defaultApprovedQty: qty,
           amount,
           status,
           statusCls,
@@ -1017,16 +952,32 @@
       .join("");
   }
 
+  function itemEligibleAmount(it) {
+    if (!it.included) return 0;
+    if (it.billedQty != null && it.billedQty > 0 && it.approvedQty != null) {
+      if (it.approvedQty === it.billedQty) return it.amount;
+      const calc =
+        it.unitPrice != null
+          ? it.approvedQty * it.unitPrice
+          : it.amount * (it.approvedQty / it.billedQty);
+      return Math.max(0, Math.round(calc * 100) / 100);
+    }
+    return it.amount;
+  }
+
   function recalcAdjustedPayout(claim) {
-    const anyChanged = state.auditItems.some((it) => it.included !== it.defaultIncluded);
+    const anyChanged = state.auditItems.some(
+      (it) => it.included !== it.defaultIncluded || it.approvedQty !== it.defaultApprovedQty
+    );
     if (!anyChanged) {
       state.adjustedPayout = null;
       renderPayoutGrid(claim, null);
       return;
     }
     const totalBilled = state.auditItems.reduce((s, it) => s + it.amount, 0);
-    const eligible = state.auditItems.reduce((s, it) => (it.included ? s + it.amount : s), 0);
-    const excluded = Math.max(0, totalBilled - eligible);
+    const eligible =
+      Math.round(state.auditItems.reduce((s, it) => s + itemEligibleAmount(it), 0) * 100) / 100;
+    const excluded = Math.max(0, Math.round((totalBilled - eligible) * 100) / 100);
     const copayPct = claim.payout?.copay_percentage != null ? Number(claim.payout.copay_percentage) : 0;
     const copayDeducted = Math.round(eligible * (copayPct / 100) * 100) / 100;
     const afterCopay = Math.max(0, Math.round((eligible - copayDeducted) * 100) / 100);
@@ -1058,6 +1009,24 @@
         const disabledAttr = isFinalized ? "disabled" : "";
         const checkedAttr = it.included ? "checked" : "";
         const rowCls = it.included ? "" : "row-excluded";
+        const displayAmount = it.included ? itemEligibleAmount(it) : it.amount;
+        const rxHint =
+          it.rxQty != null
+            ? !isFinalized && it.billedQty > it.rxQty && it.approvedQty !== it.rxQty
+              ? `<button type="button" class="qty-match-rx" data-match-rx="${esc(it.id)}">Cap to Rx (${it.rxQty})</button>`
+              : `<span class="audit-qty-hint">Rx: ${it.rxQty}</span>`
+            : "";
+        const qtyCell =
+          it.billedQty != null && it.billedQty > 0
+            ? `<div class="audit-qty-cell">
+                 <div class="qty-stepper">
+                   <button type="button" class="qty-step-btn" data-qty-step="-1" data-qty-id="${esc(it.id)}" ${disabledAttr} aria-label="Decrease quantity">&minus;</button>
+                   <input type="number" class="audit-qty-input" data-audit-qty="${esc(it.id)}" min="0" max="${it.billedQty}" step="1" value="${it.approvedQty ?? it.billedQty}" ${disabledAttr} aria-label="Approved quantity for ${esc(it.desc)}" />
+                   <button type="button" class="qty-step-btn" data-qty-step="1" data-qty-id="${esc(it.id)}" ${disabledAttr} aria-label="Increase quantity">+</button>
+                 </div>
+                 ${rxHint}
+               </div>`
+            : "—";
         return `
           <tr class="${rowCls}">
             <td>
@@ -1070,9 +1039,9 @@
               <span>${esc(it.desc)}</span>
               <span class="audit-item-sub">${esc(it.itemType)}</span>
             </td>
-            <td class="num">${esc(it.qtyText)}</td>
+            <td class="num">${qtyCell}</td>
             <td><span class="${it.statusCls}">${esc(it.status)}</span></td>
-            <td class="num">${esc(fmtMoney(it.amount, curr))}</td>
+            <td class="num" data-audit-amount="${esc(it.id)}">${esc(fmtMoney(displayAmount, curr))}</td>
           </tr>
         `;
       })
@@ -1120,6 +1089,38 @@
     } else {
       dupBox.classList.add("hidden");
       dupBox.innerHTML = "";
+    }
+
+    // Document Authenticity / Tampering Alert Banner
+    const authBox = $("authenticity-alert-box");
+    const authAlerts = claim.authenticity_alerts || [];
+    if (authAlerts.length) {
+      authBox.classList.remove("hidden");
+      authBox.innerHTML =
+        `<strong>Document Authenticity Alert</strong>` +
+        authAlerts
+          .map((a) => {
+            const riskCls = a.risk_level === "high" ? "badge badge-escalate" : "badge badge-info";
+            const riskText = a.risk_level === "high" ? "High Risk" : "Medium Risk";
+            const signals = (a.signals || []).length
+              ? `<ul>${a.signals.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>`
+              : a.summary
+                ? `<p style="margin:4px 0 0; color:var(--text);">${esc(a.summary)}</p>`
+                : "";
+            return `
+              <div class="authenticity-item">
+                <div class="authenticity-alert-head">
+                  <button type="button" class="evidence-doc-link" data-jump-doc="${esc(a.doc_key)}">${esc(docTabLabel(a.doc_key))} (${esc(a.filename)}) &#8599;</button>
+                  <span class="${riskCls}">${riskText}</span>
+                </div>
+                ${signals}
+              </div>
+            `;
+          })
+          .join("");
+    } else {
+      authBox.classList.add("hidden");
+      authBox.innerHTML = "";
     }
 
     // Document Tabs
@@ -1244,21 +1245,53 @@
     }
   }
 
-  function openDecisionModal(verdict) {
+  function openDecisionModal(verdict, prefillNote = null) {
     if (!state.activeClaim) return;
     state.pendingDecisionVerdict = verdict;
+    const isApprove = verdict === "Approved";
     const isReject = verdict === "Rejected";
-    $("decision-modal-title").textContent = isReject ? "Reject Claim" : "Request More Info";
+
+    $("decision-modal-title").textContent = isApprove
+      ? "Approve Claim"
+      : isReject
+        ? "Reject Claim"
+        : "Request More Info";
+
+    const summaryEl = $("decision-modal-summary");
+    if (isApprove) {
+      const payAmt =
+        state.adjustedPayout != null
+          ? state.adjustedPayout
+          : Number(state.activeClaim.payout?.final_payout || 0);
+      summaryEl.textContent = `Approved payout: ${fmtMoney(payAmt, state.activeClaim.payout?.currency)}`;
+      summaryEl.classList.remove("hidden");
+    } else {
+      summaryEl.textContent = "";
+      summaryEl.classList.add("hidden");
+    }
+
     $("decision-modal-label").textContent = isReject
       ? "Rejection Reason (required)"
       : "Message for Policyholder (optional)";
-    $("decision-note").placeholder = isReject
-      ? "Explain why this claim is being rejected..."
-      : "Specify what missing or corrected documents are needed...";
-    $("decision-note").value = state.activeClaim.adjuster_decision?.note || "";
+    $("decision-note").placeholder = isApprove
+      ? "Optional approval note for the policyholder..."
+      : isReject
+        ? "Explain why this claim is being rejected..."
+        : "Specify what missing or corrected documents are needed...";
+    $("decision-note").value =
+      prefillNote !== null ? prefillNote : state.activeClaim.adjuster_decision?.note || "";
+
     const submitBtn = $("decision-modal-submit");
-    submitBtn.textContent = isReject ? "Confirm Rejection" : "Send Request";
-    submitBtn.className = isReject ? "btn btn-reject" : "btn btn-info";
+    submitBtn.textContent = isApprove
+      ? "Confirm Approval"
+      : isReject
+        ? "Confirm Rejection"
+        : "Send Request";
+    submitBtn.className = isApprove
+      ? "btn btn-approve"
+      : isReject
+        ? "btn btn-reject"
+        : "btn btn-info";
     showError("decision-modal-error", "");
     openModal("decision-modal");
     $("decision-note").focus();
@@ -1443,75 +1476,6 @@
     }
   });
 
-  // Adjuster Voice-to-Note (MediaRecorder -> Gemini audio transcription)
-  let mediaRecorder = null;
-  let audioChunks = [];
-
-  async function toggleVoiceNote() {
-    if (!state.activeClaim) return;
-    const btn = $("voice-note-btn");
-
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      mediaRecorder.stop();
-      return;
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showError("decision-modal-error", "Microphone recording is not supported in this browser.");
-      return;
-    }
-
-    showError("decision-modal-error", "");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
-      audioChunks = [];
-      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-
-      mediaRecorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
-      };
-
-      mediaRecorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        btn.classList.remove("recording");
-        btn.disabled = true;
-        const noteInput = $("decision-note");
-        const prevPlaceholder = noteInput.placeholder;
-        noteInput.placeholder = "Transcribing voice note...";
-        try {
-          const blobType = mediaRecorder.mimeType || "audio/webm";
-          const blob = new Blob(audioChunks, { type: blobType });
-          const fd = new FormData();
-          fd.append("audio", blob, "voice-note.webm");
-          const res = await api(
-            `/api/claims/${encodeURIComponent(state.activeClaim.claim_id)}/voice-note`,
-            { method: "POST", body: fd }
-          );
-          if (res.note) noteInput.value = res.note;
-        } catch (err) {
-          showError("decision-modal-error", err.message);
-        } finally {
-          noteInput.placeholder = prevPlaceholder;
-          btn.disabled = false;
-          mediaRecorder = null;
-          audioChunks = [];
-        }
-      };
-
-      mediaRecorder.start();
-      btn.classList.add("recording");
-      btn.title = "Click to stop recording";
-    } catch {
-      showError(
-        "decision-modal-error",
-        "Microphone permission was denied or no microphone was found."
-      );
-    }
-  }
-
-  $("voice-note-btn").addEventListener("click", toggleVoiceNote);
-
   // Adjuster Real-Time Live Voice Assistant (WebSocket <-> Gemini Live API)
   let liveWs = null;
   let liveMicStream = null;
@@ -1522,6 +1486,7 @@
   let liveActiveSources = [];
   let liveInText = "";
   let liveOutText = "";
+  let liveTurnDone = false;
 
   function clearLivePlayback() {
     liveActiveSources.forEach((s) => {
@@ -1635,6 +1600,7 @@
       liveWs = ws;
       liveInText = "";
       liveOutText = "";
+      liveTurnDone = false;
 
       const scopeTag = state.activeClaim?.claim_id
         ? `${state.activeClaim.claim_id} + Queue`
@@ -1676,14 +1642,108 @@
         } else if (msg.type === "interrupted") {
           clearLivePlayback();
           liveOutText = "";
+          liveTurnDone = false;
         } else if (msg.type === "input_transcript") {
+          if (liveTurnDone) {
+            liveInText = "";
+            liveOutText = "";
+            liveTurnDone = false;
+          }
           liveInText = (liveInText + " " + msg.text).trim();
           $("assistant-question").textContent = `You (${scopeTag}): "${liveInText}"`;
         } else if (msg.type === "output_transcript") {
+          if (liveTurnDone) {
+            liveOutText = "";
+            liveTurnDone = false;
+          }
           liveOutText = (liveOutText + msg.text).trim();
           $("assistant-answer").textContent = liveOutText;
         } else if (msg.type === "turn_complete") {
-          liveInText = "";
+          liveTurnDone = true;
+        } else if (msg.type === "ui_action") {
+          if (msg.action === "open_customer_claims" && msg.customer_key) {
+            state.activeClaim = null;
+            state.selectedCustomer = {
+              key: msg.customer_key,
+              name: msg.customer_name || msg.customer_key,
+            };
+            $("reviewer-detail-view").classList.add("hidden");
+            $("reviewer-queue-view").classList.remove("hidden");
+            loadReviewerQueue();
+          } else if (msg.action === "go_back") {
+            if (state.activeClaim) {
+              state.activeClaim = null;
+              $("reviewer-detail-view").classList.add("hidden");
+              $("reviewer-queue-view").classList.remove("hidden");
+              loadReviewerQueue();
+            } else if (state.selectedCustomer) {
+              state.selectedCustomer = null;
+              renderReviewerQueue();
+            }
+          } else if (msg.action === "show_all_customers") {
+            state.activeClaim = null;
+            state.selectedCustomer = null;
+            $("reviewer-detail-view").classList.add("hidden");
+            $("reviewer-queue-view").classList.remove("hidden");
+            loadReviewerQueue();
+          } else if (msg.action === "open_claim" && msg.claim_id) {
+            openClaimDetail(msg.claim_id, { notifyLive: false });
+          } else if (msg.action === "show_document" && msg.doc_key && state.activeClaim) {
+            const resolved = resolveDocKey(state.activeClaim, msg.doc_key) || msg.doc_key;
+            showClaimDocument(state.activeClaim, resolved);
+          } else if (msg.action === "prepare_decision" && state.activeClaim) {
+            openDecisionModal(msg.verdict || "Request More Info", msg.note ?? "");
+          } else if (msg.action === "update_line_item" && state.activeClaim) {
+            const dec = state.activeClaim.adjuster_decision;
+            const locked =
+              dec &&
+              (dec.final_verdict === "Approved" ||
+                dec.final_verdict === "Fast-Track Approve" ||
+                dec.final_verdict === "Rejected");
+            if (!locked) {
+              if (msg.reset_all) {
+                state.auditItems.forEach((it) => {
+                  it.included = it.defaultIncluded;
+                  it.approvedQty = it.defaultApprovedQty;
+                });
+                state.adjustedPayout = null;
+                renderPayoutGrid(state.activeClaim, null);
+                renderAuditTable(state.activeClaim, false);
+              } else {
+                const q = (msg.item_name || "").toLowerCase();
+                const target = state.auditItems.find((it) =>
+                  (it.desc || "").toLowerCase().includes(q)
+                );
+                if (target) {
+                  if (msg.quantity != null) {
+                    applyAuditQty(target.id, Number(msg.quantity));
+                  } else if (typeof msg.included === "boolean") {
+                    target.included = msg.included;
+                    if (target.included && target.approvedQty === 0 && target.billedQty != null) {
+                      target.approvedQty =
+                        target.rxQty != null
+                          ? Math.min(target.rxQty, target.billedQty)
+                          : target.billedQty;
+                    }
+                    renderAuditTable(state.activeClaim, false);
+                    recalcAdjustedPayout(state.activeClaim);
+                  }
+                }
+              }
+            }
+          } else if (msg.action === "download_report") {
+            triggerReportDownload(msg.claim_id || state.activeClaim?.claim_id);
+          } else if (msg.action === "confirm_decision" && state.activeClaim && state.pendingDecisionVerdict) {
+            const modalOpen = !$("decision-modal").classList.contains("hidden");
+            if (modalOpen) {
+              saveDecision(state.pendingDecisionVerdict, $("decision-note").value).then((ok) => {
+                if (ok) {
+                  state.pendingDecisionVerdict = null;
+                  closeModal("decision-modal");
+                }
+              });
+            }
+          }
         } else if (msg.type === "error") {
           showError("app-error", msg.message || "Live Voice Assistant error.");
           stopLiveAssistant();
@@ -2148,13 +2208,30 @@
     state.activeClaim = null;
     $("reviewer-detail-view").classList.add("hidden");
     $("reviewer-queue-view").classList.remove("hidden");
+    notifyLiveContext(null);
     loadReviewerQueue();
+  });
+
+  function triggerReportDownload(claimId) {
+    if (!claimId) return;
+    window.location.href = `/api/claims/${encodeURIComponent(claimId)}/report`;
+  }
+
+  $("download-report-btn").addEventListener("click", () => {
+    if (state.activeClaim) triggerReportDownload(state.activeClaim.claim_id);
   });
 
   $("doc-tabs").addEventListener("click", (e) => {
     const btn = e.target.closest(".doc-tab");
     if (btn && state.activeClaim) {
       showClaimDocument(state.activeClaim, btn.dataset.docKey);
+    }
+  });
+
+  $("authenticity-alert-box").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-jump-doc]");
+    if (btn && state.activeClaim) {
+      showClaimDocument(state.activeClaim, btn.dataset.jumpDoc);
     }
   });
 
@@ -2165,28 +2242,68 @@
     }
   });
 
+  function applyAuditQty(itemId, newQty) {
+    if (!state.activeClaim) return;
+    const item = state.auditItems.find((it) => it.id === itemId);
+    if (!item || item.billedQty == null) return;
+    let val = Number(newQty);
+    if (!Number.isFinite(val) || val < 0) val = 0;
+    if (val > item.billedQty) val = item.billedQty;
+    item.approvedQty = val;
+    item.included = val > 0;
+    renderAuditTable(state.activeClaim, false);
+    recalcAdjustedPayout(state.activeClaim);
+  }
+
   $("line-items-wrap").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-jump-doc]");
     if (btn && state.activeClaim) {
       showClaimDocument(state.activeClaim, btn.dataset.jumpDoc);
+      return;
+    }
+    const stepBtn = e.target.closest("[data-qty-step]");
+    if (stepBtn && state.activeClaim) {
+      const id = stepBtn.dataset.qtyId;
+      const item = state.auditItems.find((it) => it.id === id);
+      if (item) applyAuditQty(id, (item.approvedQty ?? item.billedQty ?? 0) + Number(stepBtn.dataset.qtyStep));
+      return;
+    }
+    const capBtn = e.target.closest("[data-match-rx]");
+    if (capBtn && state.activeClaim) {
+      const id = capBtn.dataset.matchRx;
+      const item = state.auditItems.find((it) => it.id === id);
+      if (item && item.rxQty != null) applyAuditQty(id, item.rxQty);
     }
   });
 
   $("line-items-wrap").addEventListener("change", (e) => {
+    if (!state.activeClaim) return;
+    const curr = state.activeClaim.payout?.currency || "";
+
     const cb = e.target.closest("[data-audit-id]");
-    if (!cb || !state.activeClaim) return;
-    const item = state.auditItems.find((it) => it.id === cb.dataset.auditId);
-    if (!item) return;
-    item.included = cb.checked;
-    const tr = cb.closest("tr");
-    if (tr) tr.classList.toggle("row-excluded", !item.included);
-    recalcAdjustedPayout(state.activeClaim);
+    if (cb) {
+      const item = state.auditItems.find((it) => it.id === cb.dataset.auditId);
+      if (!item) return;
+      item.included = cb.checked;
+      if (item.included && item.approvedQty === 0 && item.billedQty != null) {
+        item.approvedQty = item.rxQty != null ? Math.min(item.rxQty, item.billedQty) : item.billedQty;
+      }
+      renderAuditTable(state.activeClaim, false);
+      recalcAdjustedPayout(state.activeClaim);
+      return;
+    }
+
+    const qInput = e.target.closest("[data-audit-qty]");
+    if (qInput) {
+      applyAuditQty(qInput.dataset.auditQty, qInput.value);
+    }
   });
 
   $("reset-payout-btn").addEventListener("click", () => {
     if (!state.activeClaim) return;
     state.auditItems.forEach((it) => {
       it.included = it.defaultIncluded;
+      it.approvedQty = it.defaultApprovedQty;
     });
     state.adjustedPayout = null;
     renderPayoutGrid(state.activeClaim, null);

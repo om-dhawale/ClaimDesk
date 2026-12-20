@@ -25,7 +25,6 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from app.auth import (
     COOKIE_NAME,
@@ -40,6 +39,7 @@ from app.config import Settings, get_settings
 from app.models import (
     AdjusterDecision,
     AdjusterDecisionRequest,
+    AuthenticityAlert,
     BillExtraction,
     ClaimExtractionBundle,
     ClaimRecord,
@@ -56,6 +56,7 @@ from app.models import (
 )
 from app.rules.engine import evaluate_claim
 from app.services.extractor import DocumentExtractor
+from app.services.report import build_adjudication_report_pdf
 from app.storage.base import StorageBackend
 from app.storage.local import LocalStorageBackend, count_claim_docs, safe_filename
 
@@ -71,15 +72,6 @@ ALLOWED_MIME_TYPES = {
     "image/jpg",
     "image/png",
     "image/webp",
-}
-
-ALLOWED_AUDIO_MIME_TYPES = {
-    "audio/webm",
-    "audio/ogg",
-    "audio/mp4",
-    "audio/mpeg",
-    "audio/wav",
-    "audio/x-wav",
 }
 
 app = FastAPI(title="ClaimDesk", version="0.1.0")
@@ -581,6 +573,7 @@ async def create_claim(
 
     prescriptions: list[PrescriptionExtraction] = []
     bills: list[BillExtraction] = []
+    authenticity_alerts: list[AuthenticityAlert] = []
     category_counts = {"prescription": 0, "bill": 0, "other": 0}
 
     for item in segregated:
@@ -603,6 +596,16 @@ async def create_claim(
             prescriptions.append(item.extraction)
         elif item.category == "bill" and isinstance(item.extraction, BillExtraction):
             bills.append(item.extraction)
+        if item.authenticity and item.authenticity.risk_level in ("medium", "high"):
+            authenticity_alerts.append(
+                AuthenticityAlert(
+                    doc_key=doc_key,
+                    filename=item.filename,
+                    risk_level=item.authenticity.risk_level,
+                    signals=item.authenticity.signals,
+                    summary=item.authenticity.summary,
+                )
+            )
 
     extracted_bundle = ClaimExtractionBundle(
         policy=policy_record.extracted,
@@ -623,7 +626,7 @@ async def create_claim(
         bills=extracted_bundle.bills,
         storage=storage,
     )
-    if duplicate_alerts:
+    if duplicate_alerts or authenticity_alerts:
         verdict = "Escalate to Adjuster"
 
     now = datetime.now(timezone.utc)
@@ -644,6 +647,7 @@ async def create_claim(
         rule_results=rule_results,
         payout=payout,
         duplicate_invoice_alerts=duplicate_alerts,
+        authenticity_alerts=authenticity_alerts,
         verdict=verdict,
         created_at=now,
         updated_at=now,
@@ -690,6 +694,25 @@ def get_claim(
     if claim is None:
         raise HTTPException(status_code=404, detail="Claim not found.")
     return claim
+
+
+@app.get("/api/claims/{claim_id}/report")
+def download_claim_report(
+    claim_id: str,
+    _reviewer: UserSession = Depends(require_reviewer),
+    storage: StorageBackend = Depends(get_storage),
+):
+    claim = storage.get_claim(claim_id)
+    if claim is None:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    pdf_bytes = build_adjudication_report_pdf(claim)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{claim_id}-adjudication-report.pdf"'
+        },
+    )
 
 
 @app.get("/api/claims/{claim_id}/documents/{doc_key}")
@@ -794,6 +817,16 @@ async def add_claim_documents(
             claim.extracted.prescriptions.append(item.extraction)
         elif item.category == "bill" and isinstance(item.extraction, BillExtraction):
             claim.extracted.bills.append(item.extraction)
+        if item.authenticity and item.authenticity.risk_level in ("medium", "high"):
+            claim.authenticity_alerts.append(
+                AuthenticityAlert(
+                    doc_key=doc_key,
+                    filename=item.filename,
+                    risk_level=item.authenticity.risk_level,
+                    signals=item.authenticity.signals,
+                    summary=item.authenticity.summary,
+                )
+            )
 
     rule_results, matches, payout, verdict = evaluate_claim(
         claim.extracted.policy,
@@ -808,7 +841,7 @@ async def add_claim_documents(
         bills=claim.extracted.bills,
         storage=storage,
     )
-    if duplicate_alerts:
+    if duplicate_alerts or claim.authenticity_alerts:
         verdict = "Escalate to Adjuster"
     claim.rule_results = rule_results
     claim.medicine_matches = matches
@@ -831,51 +864,130 @@ async def add_claim_documents(
     return _to_customer_claim_summary(claim)
 
 
-@app.post("/api/claims/{claim_id}/voice-note")
-async def create_voice_note(
-    claim_id: str,
-    audio: UploadFile = File(...),
-    _reviewer: UserSession = Depends(require_reviewer),
-    settings: Settings = Depends(get_settings),
-    storage: StorageBackend = Depends(get_storage),
-    extractor: DocumentExtractor = Depends(get_extractor),
-):
-    claim = storage.get_claim(claim_id)
-    if claim is None:
-        raise HTTPException(status_code=404, detail="Claim not found.")
-
-    raw_mime = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
-    if raw_mime not in ALLOWED_AUDIO_MIME_TYPES:
-        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{raw_mime}'.")
-
-    data = await audio.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
-    if len(data) > settings.max_file_size_bytes:
-        raise HTTPException(status_code=413, detail="Audio clip exceeds size limit.")
-
-    context_lines = [
-        f"- {r.name}: {r.summary}"
-        for r in claim.rule_results
-        if r.outcome != "PASS"
-    ]
-    if claim.duplicate_invoice_alerts:
-        context_lines.extend(f"- Duplicate: {a}" for a in claim.duplicate_invoice_alerts)
-
-    try:
-        note = await extractor.transcribe_voice_note(
-            claim_id=claim_id,
-            data=data,
-            mime_type=raw_mime,
-            context="\n".join(context_lines),
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("claim_id=%s action=voice_note_failed", claim_id)
-        raise HTTPException(status_code=502, detail="Failed to transcribe voice note.") from exc
-
-    return {"note": note}
+def _serialize_claim_for_assistant(active: ClaimRecord) -> dict:
+    pol = active.extracted.policy
+    return {
+        "claim_id": active.claim_id,
+        "customer_name": active.customer_name,
+        "documents": [
+            {"doc_key": k, "category": m.category, "filename": m.filename}
+            for k, m in active.documents.items()
+        ],
+        "policy": {
+            "policy_number": pol.policy_number.value,
+            "insured_name": pol.insured_name.value,
+            "start_date": pol.policy_start_date.value,
+            "end_date": pol.policy_end_date.value,
+            "waiting_period_days": pol.waiting_period_days.value,
+            "opd_covered": pol.opd_covered.value,
+            "copay_percentage": (
+                str(pol.copay_percentage.value)
+                if pol.copay_percentage.value is not None
+                else None
+            ),
+            "opd_sublimit": (
+                str(pol.opd_sublimit.value) if pol.opd_sublimit.value is not None else None
+            ),
+            "currency": pol.currency.value,
+        },
+        "prescriptions": [
+            {
+                "index": idx,
+                "doctor_name": rx.doctor_name.value,
+                "prescription_date": rx.prescription_date.value,
+                "doctor_signature_present": rx.doctor_signature_present.value,
+                "medicines": [
+                    {
+                        "name": m.name.value,
+                        "dosage": m.dosage.value,
+                        "quantity": str(m.quantity.value) if m.quantity.value is not None else None,
+                    }
+                    for m in rx.prescribed_medicines
+                ],
+            }
+            for idx, rx in enumerate(active.extracted.prescriptions, start=1)
+        ],
+        "bills": [
+            {
+                "index": idx,
+                "vendor_name": b.vendor_name.value,
+                "invoice_number": b.invoice_number.value,
+                "bill_date": b.bill_date.value,
+                "total_amount": (
+                    str(b.total_amount.value) if b.total_amount.value is not None else None
+                ),
+                "line_items": [
+                    {
+                        "description": li.description.value,
+                        "item_type": li.item_type,
+                        "quantity": (
+                            str(li.quantity.value) if li.quantity.value is not None else None
+                        ),
+                        "line_total": (
+                            str(li.line_total.value) if li.line_total.value is not None else None
+                        ),
+                    }
+                    for li in b.line_items
+                ],
+            }
+            for idx, b in enumerate(active.extracted.bills, start=1)
+        ],
+        "payout": {
+            "total_billed": str(active.payout.total_billed),
+            "excluded": str(active.payout.excluded_non_covered),
+            "eligible": str(active.payout.eligible_amount),
+            "copay_deducted": str(active.payout.copay_deducted),
+            "final_payout": str(active.payout.final_payout),
+            "currency": active.payout.currency,
+        },
+        "duplicate_invoice_alerts": active.duplicate_invoice_alerts,
+        "authenticity_alerts": [
+            {
+                "doc_key": a.doc_key,
+                "filename": a.filename,
+                "risk_level": a.risk_level,
+                "signals": a.signals,
+                "summary": a.summary,
+            }
+            for a in active.authenticity_alerts
+        ],
+        "triage_verdict": active.verdict,
+        "adjuster_decision": (
+            {
+                "final_verdict": active.adjuster_decision.final_verdict,
+                "approved_payout": (
+                    str(active.adjuster_decision.approved_payout)
+                    if active.adjuster_decision.approved_payout is not None
+                    else None
+                ),
+                "note": active.adjuster_decision.note,
+            }
+            if active.adjuster_decision
+            else None
+        ),
+        "rule_results": [
+            {
+                "rule": r.name,
+                "outcome": r.outcome,
+                "summary": r.summary,
+                "details": r.details,
+            }
+            for r in active.rule_results
+        ],
+        "medicine_matches": [
+            {
+                "billed_item": m.billed_item,
+                "prescribed_item": m.prescribed_item,
+                "billed_qty": str(m.billed_qty) if m.billed_qty is not None else None,
+                "prescribed_qty": (
+                    str(m.prescribed_qty) if m.prescribed_qty is not None else None
+                ),
+                "match_type": m.match_type,
+                "reason": m.reason,
+            }
+            for m in active.medicine_matches
+        ],
+    }
 
 
 def _build_adjuster_assistant_context(
@@ -904,75 +1016,7 @@ def _build_adjuster_assistant_context(
     if active_claim_id:
         active = storage.get_claim(active_claim_id)
         if active is not None:
-            pol = active.extracted.policy
-            context_obj["currently_open_claim"] = {
-                "claim_id": active.claim_id,
-                "customer_name": active.customer_name,
-                "policy": {
-                    "policy_number": pol.policy_number.value,
-                    "insured_name": pol.insured_name.value,
-                    "start_date": pol.policy_start_date.value,
-                    "end_date": pol.policy_end_date.value,
-                    "waiting_period_days": pol.waiting_period_days.value,
-                    "opd_covered": pol.opd_covered.value,
-                    "copay_percentage": (
-                        str(pol.copay_percentage.value)
-                        if pol.copay_percentage.value is not None
-                        else None
-                    ),
-                    "opd_sublimit": (
-                        str(pol.opd_sublimit.value)
-                        if pol.opd_sublimit.value is not None
-                        else None
-                    ),
-                    "currency": pol.currency.value,
-                },
-                "payout": {
-                    "total_billed": str(active.payout.total_billed),
-                    "excluded": str(active.payout.excluded_non_covered),
-                    "eligible": str(active.payout.eligible_amount),
-                    "copay_deducted": str(active.payout.copay_deducted),
-                    "final_payout": str(active.payout.final_payout),
-                    "currency": active.payout.currency,
-                },
-                "duplicate_invoice_alerts": active.duplicate_invoice_alerts,
-                "triage_verdict": active.verdict,
-                "adjuster_decision": (
-                    {
-                        "final_verdict": active.adjuster_decision.final_verdict,
-                        "approved_payout": (
-                            str(active.adjuster_decision.approved_payout)
-                            if active.adjuster_decision.approved_payout is not None
-                            else None
-                        ),
-                        "note": active.adjuster_decision.note,
-                    }
-                    if active.adjuster_decision
-                    else None
-                ),
-                "rule_results": [
-                    {
-                        "rule": r.name,
-                        "outcome": r.outcome,
-                        "summary": r.summary,
-                        "details": r.details,
-                    }
-                    for r in active.rule_results
-                ],
-                "medicine_matches": [
-                    {
-                        "billed_item": m.billed_item,
-                        "prescribed_item": m.prescribed_item,
-                        "billed_qty": str(m.billed_qty) if m.billed_qty is not None else None,
-                        "prescribed_qty": (
-                            str(m.prescribed_qty) if m.prescribed_qty is not None else None
-                        ),
-                        "match_type": m.match_type,
-                        "reason": m.reason,
-                    }
-                    for m in active.medicine_matches
-                ],
-            }
+            context_obj["currently_open_claim"] = _serialize_claim_for_assistant(active)
     return context_obj
 
 
@@ -996,9 +1040,28 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         _build_adjuster_assistant_context(storage, active_id), separators=(",", ":")
     )
     system_prompt = (
-        "You are ClaimDesk Live Voice Assistant for a health insurance claims adjuster. "
+        "You are ClaimDesk Live Voice Copilot for a health insurance claims adjuster. "
+        "Always detect and reply in the same language the adjuster speaks (including Hindi, "
+        "Hinglish, regional Indian languages, or any other language); when drafting a "
+        "policyholder note, write it in English unless the adjuster requests another language. "
         "Answer spoken questions accurately, concisely (1-3 sentences), and conversationally "
-        "using ONLY the structured claims data below. Never invent claims, numbers, or rules.\n\n"
+        "using ONLY the structured claims data and tool results. Never invent claims, numbers, "
+        "or policy rules. Use your tools whenever the adjuster asks about another claim's details "
+        "(get_claim_details), asks to open a customer's claims list (open_customer_claims), "
+        "asks to go back one screen (go_back), asks to return to the all-customers queue "
+        "(show_all_customers), asks to open a claim (open_claim), asks to view a specific "
+        "PDF/image (show_document), asks to include/exclude or change quantity of a billed line "
+        "item or reset payout (update_line_item), or asks to approve, reject, or request more "
+        "info on the open claim (prepare_decision). "
+        "IMPORTANT DECISION FLOW: "
+        "1) If the adjuster says 'reject this claim' or 'request more info' without giving a reason, "
+        "immediately call `prepare_decision(verdict=..., note='')` to open the modal, then ask the "
+        "adjuster what reason/message they want to include (or offer to draft one from the findings). "
+        "2) Once they give a reason or ask you to draft it, call `prepare_decision(verdict=..., note=...)` "
+        "to fill the modal with a clear, polite policyholder message and ask them to confirm. "
+        "3) For 'approve this claim', call `prepare_decision(verdict='Approved', note='')` to open the "
+        "confirmation modal, state the payout, and ask them to confirm. "
+        "4) ONLY call `confirm_decision` AFTER the adjuster explicitly says yes/confirm.\n\n"
         f"Structured Claim Data:\n{context_json}"
     )
 
@@ -1009,9 +1072,171 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         api_key=settings.gemini_api_key.strip(),
         http_options=types.HttpOptions(api_version="v1beta"),
     )
+
+    live_tools = [
+        types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name="get_claim_details",
+                    description=(
+                        "Fetch full details (policy, prescriptions, bills, line items, doctors, "
+                        "vendors, rule checks, payout, duplicate alerts) for any claim_id."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "claim_id": types.Schema(
+                                type=types.Type.STRING,
+                                description="Claim ID such as CLM-7696D637",
+                            )
+                        },
+                        required=["claim_id"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="open_customer_claims",
+                    description=(
+                        "Open a specific customer's claims list view in the Adjuster Dashboard "
+                        "(e.g. 'Ananya Sharma' or 'ananya')."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "customer_name": types.Schema(
+                                type=types.Type.STRING,
+                                description="Customer full name or username, e.g. Ananya Sharma",
+                            )
+                        },
+                        required=["customer_name"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="go_back",
+                    description=(
+                        "Navigate back one level in the Adjuster Dashboard "
+                        "(from an open claim to the customer's claims list, or from a customer's "
+                        "claims list to All Customers)."
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="show_all_customers",
+                    description=(
+                        "Navigate back to the top-level All Customers queue view in the "
+                        "Adjuster Dashboard."
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="open_claim",
+                    description=(
+                        "Open a specific claim in the Adjuster Split-Screen Workbench UI and "
+                        "return its full details."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "claim_id": types.Schema(
+                                type=types.Type.STRING,
+                                description="Claim ID to open, e.g. CLM-7696D637",
+                            )
+                        },
+                        required=["claim_id"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="show_document",
+                    description=(
+                        "Switch the left-hand Document Viewer on the currently open claim to a "
+                        "specific document tab (e.g. policy, bill_1, bill_2, prescription_1, other_1)."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "doc_key": types.Schema(
+                                type=types.Type.STRING,
+                                description="Document key such as policy, bill_1, prescription_1",
+                            )
+                        },
+                        required=["doc_key"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="prepare_decision",
+                    description=(
+                        "Open or update the decision modal on the currently open claim for "
+                        "Approved, Request More Info, or Rejected. Pass an empty string for `note` "
+                        "to open the modal first and ask the adjuster for a reason, then call again "
+                        "with the filled `note` once they provide it."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "verdict": types.Schema(
+                                type=types.Type.STRING,
+                                description="One of 'Approved', 'Request More Info', or 'Rejected'",
+                                enum=["Approved", "Request More Info", "Rejected"],
+                            ),
+                            "note": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "Optional policyholder message/reason (pass empty string '' "
+                                    "when opening the modal before asking for the reason)."
+                                ),
+                            ),
+                        },
+                        required=["verdict"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="update_line_item",
+                    description=(
+                        "Update the interactive Line-Item Audit table on the currently open claim: "
+                        "include/exclude a specific billed item, change its approved quantity "
+                        "(e.g. cap Azithromycin to 3), or reset all line items to default."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "item_name": types.Schema(
+                                type=types.Type.STRING,
+                                description="Name or partial name of the billed line item (e.g. 'Azithromycin', 'Vitamin D3', 'Consultation')",
+                            ),
+                            "included": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Set true to include/check the item, false to exclude/uncheck it",
+                            ),
+                            "quantity": types.Schema(
+                                type=types.Type.NUMBER,
+                                description="Optional new approved quantity (e.g. 3)",
+                            ),
+                            "reset_all": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Set true to reset all line items and payout back to defaults",
+                            ),
+                        },
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="download_report",
+                    description=(
+                        "Download the PDF Adjudication Report for the currently open claim."
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="confirm_decision",
+                    description=(
+                        "Submit and finalize the currently open decision modal. ONLY call this "
+                        "after `prepare_decision` has opened the modal and the adjuster has "
+                        "explicitly confirmed."
+                    ),
+                ),
+            ]
+        )
+    ]
+
     live_config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
         system_instruction=system_prompt,
+        tools=live_tools,
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
@@ -1027,7 +1252,174 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         ) as live_session:
             await websocket.send_json({"type": "ready"})
 
+            async def handle_tool_calls(tool_call):
+                nonlocal active_id
+                responses = []
+                for call in tool_call.function_calls or []:
+                    args = call.args or {}
+                    name = call.name
+                    result: dict = {}
+                    if name == "get_claim_details":
+                        cid = str(args.get("claim_id", "")).strip()
+                        rec = storage.get_claim(cid)
+                        if rec is None:
+                            result = {"error": f"Claim '{cid}' not found."}
+                        else:
+                            result = {"claim": _serialize_claim_for_assistant(rec)}
+                    elif name == "open_customer_claims":
+                        query = str(args.get("customer_name", "")).strip().lower()
+                        all_claims = storage.list_claims(limit=100)
+                        matched = next(
+                            (
+                                s
+                                for s in all_claims
+                                if query
+                                and (
+                                    query in (s.customer_name or "").lower()
+                                    or query in (s.submitted_by or "").lower()
+                                )
+                            ),
+                            None,
+                        )
+                        if matched is None:
+                            result = {"error": f"No customer matching '{query}' found."}
+                        else:
+                            active_id = None
+                            cust_key = (matched.submitted_by or matched.customer_name).lower()
+                            cust_claims = [
+                                {
+                                    "claim_id": s.claim_id,
+                                    "policy_number": s.policy_number,
+                                    "verdict": s.verdict,
+                                    "final_decision": s.final_verdict,
+                                    "payout": str(s.final_payout),
+                                    "currency": s.currency,
+                                }
+                                for s in all_claims
+                                if (s.submitted_by or s.customer_name).lower() == cust_key
+                            ]
+                            await websocket.send_json(
+                                {
+                                    "type": "ui_action",
+                                    "action": "open_customer_claims",
+                                    "customer_key": cust_key,
+                                    "customer_name": matched.customer_name,
+                                }
+                            )
+                            result = {
+                                "status": "opened_customer_claims",
+                                "customer_name": matched.customer_name,
+                                "claims": cust_claims,
+                            }
+                    elif name == "go_back":
+                        active_id = None
+                        await websocket.send_json({"type": "ui_action", "action": "go_back"})
+                        result = {"status": "navigated_back"}
+                    elif name == "show_all_customers":
+                        active_id = None
+                        await websocket.send_json(
+                            {"type": "ui_action", "action": "show_all_customers"}
+                        )
+                        result = {"status": "showing_all_customers"}
+                    elif name == "open_claim":
+                        cid = str(args.get("claim_id", "")).strip()
+                        rec = storage.get_claim(cid)
+                        if rec is None:
+                            result = {"error": f"Claim '{cid}' not found."}
+                        else:
+                            active_id = rec.claim_id
+                            await websocket.send_json(
+                                {
+                                    "type": "ui_action",
+                                    "action": "open_claim",
+                                    "claim_id": rec.claim_id,
+                                }
+                            )
+                            result = {
+                                "status": "opened",
+                                "claim": _serialize_claim_for_assistant(rec),
+                            }
+                    elif name == "show_document":
+                        dk = str(args.get("doc_key", "")).strip()
+                        await websocket.send_json(
+                            {
+                                "type": "ui_action",
+                                "action": "show_document",
+                                "doc_key": dk,
+                            }
+                        )
+                        result = {"status": "switched", "doc_key": dk}
+                    elif name == "prepare_decision":
+                        verdict = str(args.get("verdict", "Request More Info")).strip()
+                        if verdict not in ("Approved", "Request More Info", "Rejected"):
+                            verdict = "Request More Info"
+                        note = str(args.get("note", "")).strip()
+                        await websocket.send_json(
+                            {
+                                "type": "ui_action",
+                                "action": "prepare_decision",
+                                "verdict": verdict,
+                                "note": note,
+                            }
+                        )
+                        result = {
+                            "status": "decision_modal_opened",
+                            "verdict": verdict,
+                            "note": note,
+                            "instruction": (
+                                "Ask the adjuster what reason/message they want to add."
+                                if not note and verdict in ("Rejected", "Request More Info")
+                                else "Read back the decision and ask the adjuster to confirm before calling confirm_decision."
+                            ),
+                        }
+                    elif name == "update_line_item":
+                        if not active_id:
+                            result = {"error": "No claim is currently open."}
+                        else:
+                            await websocket.send_json(
+                                {
+                                    "type": "ui_action",
+                                    "action": "update_line_item",
+                                    "item_name": str(args.get("item_name", "")).strip(),
+                                    "included": args.get("included"),
+                                    "quantity": args.get("quantity"),
+                                    "reset_all": bool(args.get("reset_all", False)),
+                                }
+                            )
+                            result = {
+                                "status": "updated_line_item",
+                                "item_name": args.get("item_name"),
+                                "included": args.get("included"),
+                                "quantity": args.get("quantity"),
+                                "reset_all": bool(args.get("reset_all", False)),
+                            }
+                    elif name == "download_report":
+                        if not active_id:
+                            result = {"error": "No claim is currently open to export."}
+                        else:
+                            await websocket.send_json(
+                                {
+                                    "type": "ui_action",
+                                    "action": "download_report",
+                                    "claim_id": active_id,
+                                }
+                            )
+                            result = {"status": "downloading_report", "claim_id": active_id}
+                    elif name == "confirm_decision":
+                        await websocket.send_json(
+                            {"type": "ui_action", "action": "confirm_decision"}
+                        )
+                        result = {"status": "decision_submitted"}
+                    else:
+                        result = {"error": f"Unknown tool '{name}'."}
+                    responses.append(
+                        types.FunctionResponse(id=call.id, name=name, response=result)
+                    )
+                if responses:
+                    await live_session.send_tool_response(function_responses=responses)
+
             async def browser_to_gemini():
+                nonlocal active_id
                 try:
                     while True:
                         msg = await websocket.receive()
@@ -1041,36 +1433,85 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                             )
                         elif msg.get("text"):
                             data = json.loads(msg["text"])
-                            if data.get("type") == "audio_stream_end":
+                            mtype = data.get("type")
+                            if mtype == "audio_stream_end":
                                 await live_session.send_realtime_input(audio_stream_end=True)
+                            elif mtype == "context_update":
+                                new_cid = (data.get("claim_id") or "").strip() or None
+                                active_id = new_cid
+                                if new_cid:
+                                    rec = storage.get_claim(new_cid)
+                                    if rec is not None:
+                                        payload = json.dumps(
+                                            _serialize_claim_for_assistant(rec),
+                                            separators=(",", ":"),
+                                        )
+                                        await live_session.send_client_content(
+                                            turns=types.Content(
+                                                role="user",
+                                                parts=[
+                                                    types.Part(
+                                                        text=(
+                                                            "[Context update: Adjuster just opened "
+                                                            f"claim {new_cid}. Full details:]\n"
+                                                            f"{payload}"
+                                                        )
+                                                    )
+                                                ],
+                                            ),
+                                            turn_complete=False,
+                                        )
+                                else:
+                                    await live_session.send_client_content(
+                                        turns=types.Content(
+                                            role="user",
+                                            parts=[
+                                                types.Part(
+                                                    text=(
+                                                        "[Context update: Adjuster returned to "
+                                                        "the All Claims queue view.]"
+                                                    )
+                                                )
+                                            ],
+                                        ),
+                                        turn_complete=False,
+                                    )
                 except WebSocketDisconnect:
                     pass
 
             async def gemini_to_browser():
-                async for response in live_session.receive():
-                    sc = getattr(response, "server_content", None)
-                    if not sc:
-                        continue
-                    if getattr(sc, "interrupted", False):
-                        await websocket.send_json({"type": "interrupted"})
-                    in_tr = getattr(sc, "input_transcription", None)
-                    if in_tr and getattr(in_tr, "text", None):
-                        await websocket.send_json(
-                            {"type": "input_transcript", "text": in_tr.text}
-                        )
-                    out_tr = getattr(sc, "output_transcription", None)
-                    if out_tr and getattr(out_tr, "text", None):
-                        await websocket.send_json(
-                            {"type": "output_transcript", "text": out_tr.text}
-                        )
-                    mt = getattr(sc, "model_turn", None)
-                    if mt and getattr(mt, "parts", None):
-                        for part in mt.parts:
-                            inline = getattr(part, "inline_data", None)
-                            if inline and getattr(inline, "data", None):
-                                await websocket.send_bytes(inline.data)
-                    if getattr(sc, "turn_complete", False):
-                        await websocket.send_json({"type": "turn_complete"})
+                while True:
+                    received_any = False
+                    async for response in live_session.receive():
+                        received_any = True
+                        tc = getattr(response, "tool_call", None)
+                        if tc and getattr(tc, "function_calls", None):
+                            await handle_tool_calls(tc)
+                        sc = getattr(response, "server_content", None)
+                        if not sc:
+                            continue
+                        if getattr(sc, "interrupted", False):
+                            await websocket.send_json({"type": "interrupted"})
+                        in_tr = getattr(sc, "input_transcription", None)
+                        if in_tr and getattr(in_tr, "text", None):
+                            await websocket.send_json(
+                                {"type": "input_transcript", "text": in_tr.text}
+                            )
+                        out_tr = getattr(sc, "output_transcription", None)
+                        if out_tr and getattr(out_tr, "text", None):
+                            await websocket.send_json(
+                                {"type": "output_transcript", "text": out_tr.text}
+                            )
+                        mt = getattr(sc, "model_turn", None)
+                        if mt and getattr(mt, "parts", None):
+                            for part in mt.parts:
+                                inline = getattr(part, "inline_data", None)
+                                if inline and getattr(inline, "data", None):
+                                    await websocket.send_bytes(inline.data)
+                        if getattr(sc, "turn_complete", False):
+                            await websocket.send_json({"type": "turn_complete"})
+                    if not received_any:
+                        break
 
             t_in = asyncio.create_task(browser_to_gemini())
             t_out = asyncio.create_task(gemini_to_browser())
@@ -1092,71 +1533,6 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
             await websocket.close(code=1011)
         except Exception:
             pass
-
-
-@app.post("/api/assistant/voice")
-async def adjuster_voice_assistant(
-    audio: UploadFile = File(...),
-    claim_id: str | None = Form(default=None),
-    _reviewer: UserSession = Depends(require_reviewer),
-    settings: Settings = Depends(get_settings),
-    storage: StorageBackend = Depends(get_storage),
-    extractor: DocumentExtractor = Depends(get_extractor),
-):
-    raw_mime = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
-    if raw_mime not in ALLOWED_AUDIO_MIME_TYPES:
-        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{raw_mime}'.")
-
-    data = await audio.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
-    if len(data) > settings.max_file_size_bytes:
-        raise HTTPException(status_code=413, detail="Audio clip exceeds size limit.")
-
-    active_id = (claim_id or "").strip() or None
-    context_obj = _build_adjuster_assistant_context(storage, active_id)
-
-    try:
-        reply = await extractor.answer_voice_query(
-            data=data,
-            mime_type=raw_mime,
-            context_json=json.dumps(context_obj, separators=(",", ":")),
-            claim_id=active_id,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("action=voice_assistant_failed claim_id=%s", active_id or "all")
-        raise HTTPException(
-            status_code=502, detail="Voice assistant failed to process your question."
-        ) from exc
-
-    return {"transcript": reply.transcript, "answer": reply.answer}
-
-
-class TtsRequest(BaseModel):
-    text: str
-
-
-@app.post("/api/tts")
-async def text_to_speech(
-    payload: TtsRequest,
-    _user: UserSession = Depends(get_current_user),
-    extractor: DocumentExtractor = Depends(get_extractor),
-):
-    text = payload.text.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Text is required.")
-    if len(text) > 1000:
-        text = text[:1000]
-    try:
-        wav_bytes = await extractor.synthesize_speech(text)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("action=tts_failed")
-        raise HTTPException(status_code=502, detail="Failed to generate speech audio.") from exc
-    return Response(content=wav_bytes, media_type="audio/wav")
 
 
 @app.patch("/api/claims/{claim_id}/decision", response_model=ClaimRecord)

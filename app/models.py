@@ -56,6 +56,20 @@ class DocumentClassification(BaseModel):
     reason: str = ""
 
 
+class DocumentAuthenticity(BaseModel):
+    risk_level: Literal["low", "medium", "high"] = "low"
+    signals: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class AuthenticityAlert(BaseModel):
+    doc_key: str
+    filename: str
+    risk_level: Literal["medium", "high"]
+    signals: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
 class PolicyExtraction(BaseModel):
     policy_number: ExtractedField[str] = Field(default_factory=ExtractedField)
     insured_name: ExtractedField[str] = Field(default_factory=ExtractedField)
@@ -207,6 +221,7 @@ class ClaimRecord(BaseModel):
     rule_results: list[RuleResult] = Field(default_factory=list)
     payout: PayoutBreakdown = Field(default_factory=PayoutBreakdown)
     duplicate_invoice_alerts: list[str] = Field(default_factory=list)
+    authenticity_alerts: list[AuthenticityAlert] = Field(default_factory=list)
     verdict: TriageVerdict
     adjuster_decision: AdjusterDecision | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

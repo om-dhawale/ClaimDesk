@@ -89,8 +89,10 @@ Every extracted field uses:
 - `GET /api/claims` — Reviewer lists all claims for the queue.
 - `GET /api/claims/{claim_id}` — Reviewer fetches full `ClaimRecord` (documents, extractions, rules, payout, decision).
 - `GET /api/claims/{claim_id}/documents/{doc_key}` — Preview any segregated claim document (or attached policy) via backend proxy (owning customer or reviewer).
-- `POST /api/claims/{claim_id}/documents` — Owning customer uploads additional files when a claim is in `Request More Info`, re-running extraction and rule checks and returning the claim to `Under Review`.
-- `PATCH /api/claims/{claim_id}/decision` — Reviewer saves final decision (`Approved`, `Request More Info`, `Rejected` with required reason); `Approved` and `Rejected` are permanently locked.
+- `POST /api/claims/{claim_id}/documents` — Owning customer uploads additional files when a claim is in `Request More Info`, re-running extraction, forensics, and rule checks and returning the claim to `Under Review`.
+- `GET /api/claims/{claim_id}/report` — Reviewer downloads a PDF Adjudication Report for the claim.
+- `PATCH /api/claims/{claim_id}/decision` — Reviewer saves final decision (`Approved` with optional adjusted partial payout, `Request More Info`, `Rejected` with required reason); `Approved` and `Rejected` are permanently locked.
+- `WS /api/assistant/live` — Reviewer-only real-time multilingual Gemini Live Voice Copilot (`gemini-live-1`) with hands-free navigation, claim lookup, report export, and confirmed decision tools.
 
 ### Health
 - `GET /api/health` — Returns status, storage backend, and configured Gemini model.
