@@ -91,7 +91,7 @@ GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 
 gcloud run deploy claimdesk \
   --source . \
-  --region us-central1 \
+  --region asia-south1 \
   --allow-unauthenticated \
   --min-instances 1 \
   --max-instances 1 \

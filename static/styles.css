@@ -30,10 +30,18 @@ html {
 body {
   margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   background: #f1f5f9;
   color: var(--text);
   line-height: 1.5;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
+}
+
+code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 h1, h2, h3 {
@@ -463,6 +471,10 @@ input:focus, textarea:focus, select:focus {
   flex-shrink: 0;
 }
 
+.row-right:empty {
+  display: none;
+}
+
 .note-box {
   margin-top: 6px;
   padding: 8px 10px;
@@ -791,9 +803,14 @@ input:focus, textarea:focus, select:focus {
 }
 
 @media (max-width: 860px) {
-  .claim-modal-grid { grid-template-columns: 1fr; }
+  .claim-modal-grid {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
   .claim-modal-viewer { border-right: 0; border-bottom: 1px solid var(--border); }
-  .preview-wrap-modal { height: 380px; }
+  .claim-modal-side { overflow-y: visible; }
+  .preview-wrap-modal { height: 340px; }
 }
 
 .modal-actions {
@@ -1168,6 +1185,7 @@ input:focus, textarea:focus, select:focus {
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .audit-table {
@@ -1593,7 +1611,427 @@ input:focus, textarea:focus, select:focus {
 }
 
 @media (max-width: 960px) {
-  .workbench { grid-template-columns: 1fr; }
+  .workbench { grid-template-columns: 1fr; gap: 16px; }
   .kpi-grid { grid-template-columns: repeat(2, 1fr); }
   .decision-btn-row { grid-template-columns: 1fr; }
+  .preview-wrap { height: 520px; }
+}
+
+/* Mobile / Phone Optimization */
+@media (max-width: 640px) {
+  html {
+    font-size: 15px;
+  }
+
+  /* Prevent iOS Safari auto-zoom on focused form controls */
+  input[type="text"],
+  input[type="password"],
+  input[type="search"],
+  textarea,
+  select {
+    font-size: 16px;
+    padding: 11px 12px;
+  }
+
+  /* Topbar */
+  .topbar-inner {
+    padding: 10px 14px;
+    padding-left: max(14px, env(safe-area-inset-left));
+    padding-right: max(14px, env(safe-area-inset-right));
+    gap: 8px;
+  }
+
+  .brand {
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    flex-shrink: 0;
+  }
+
+  .brand-title {
+    font-size: 1.02rem;
+    white-space: nowrap;
+  }
+
+  .topbar-actions {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  #user-pill {
+    display: none;
+  }
+
+  .topbar-actions .btn-sm {
+    padding: 7px 10px;
+    font-size: 0.82rem;
+    min-height: 36px;
+  }
+
+  /* Layout & Cards */
+  .container {
+    padding: 14px 12px calc(32px + env(safe-area-inset-bottom));
+  }
+
+  .card {
+    padding: 16px 14px;
+    border-radius: 10px;
+  }
+
+  .card-head {
+    gap: 10px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+
+  /* Auth */
+  .auth-shell {
+    min-height: calc(100dvh - 36px);
+    padding: 8px 0;
+  }
+
+  .auth-card {
+    padding: 24px 18px;
+    border-radius: 14px;
+  }
+
+  .auth-head {
+    margin-bottom: 18px;
+  }
+
+  .auth-head h1 {
+    font-size: 1.4rem;
+  }
+
+  .password-toggle {
+    width: 36px;
+    height: 36px;
+  }
+
+  /* Buttons & Touch Targets */
+  .btn {
+    min-height: 40px;
+  }
+
+  .btn-sm {
+    min-height: 36px;
+    padding: 7px 12px;
+  }
+
+  .btn-lg {
+    min-height: 46px;
+  }
+
+  .seg-tab {
+    padding: 9px 10px;
+    font-size: 0.88rem;
+  }
+
+  /* Customer Dashboard Header */
+  .page-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .inline-tabs {
+    display: grid;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .page-actions {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .page-actions .btn {
+    flex: 1;
+    padding: 9px 10px;
+  }
+
+  /* Row Cards (Policies, Claims, Reviewer Queue) */
+  .row-card {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 14px;
+    gap: 10px;
+  }
+
+  .row-meta {
+    gap: 6px 12px;
+    font-size: 0.82rem;
+  }
+
+  .row-right {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--subtle);
+  }
+
+  .row-right .btn {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .claim-payout {
+    align-items: flex-start;
+  }
+
+  /* Upload Jobs & Assistant Panel */
+  .upload-job {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+  }
+
+  .assistant-panel {
+    padding: 12px;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .assistant-answer {
+    font-size: 0.88rem;
+    overflow-wrap: anywhere;
+  }
+
+  /* Reviewer KPIs & Queue Toolbar */
+  .kpi-grid {
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .kpi-card {
+    padding: 12px 14px;
+    border-radius: 10px;
+    gap: 4px;
+  }
+
+  .kpi-label {
+    font-size: 0.8rem;
+  }
+
+  .kpi-card strong {
+    font-size: 1.45rem;
+  }
+
+  .queue-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .toolbar-left,
+  .toolbar-right {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .filter-pills {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .filter-pill {
+    padding: 8px 6px;
+    text-align: center;
+    font-size: 0.82rem;
+  }
+
+  .search-input {
+    width: 100% !important;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .customer-group-head,
+  .group-claim-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  /* Reviewer Detail Workbench */
+  .detail-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .detail-bar-left {
+    gap: 8px;
+  }
+
+  .detail-bar > .detail-bar-left:last-child {
+    justify-content: space-between;
+  }
+
+  .viewer-pane .card-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .viewer-pane .card-head .toolbar-left {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .viewer-pane .card-head > a {
+    align-self: flex-start;
+  }
+
+  .doc-tabs {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
+
+  .doc-tab {
+    flex-shrink: 0;
+    padding: 7px 11px;
+    font-size: 0.82rem;
+  }
+
+  .preview-wrap {
+    height: 48vh;
+    min-height: 260px;
+    max-height: 400px;
+  }
+
+  .payout-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+
+  .payout-item {
+    padding: 8px 10px;
+  }
+
+  .payout-item strong {
+    font-size: 0.92rem;
+    word-break: break-word;
+  }
+
+  .audit-table {
+    min-width: 500px;
+    font-size: 0.8rem;
+  }
+
+  .qty-step-btn {
+    width: 30px;
+    height: 32px;
+  }
+
+  .audit-qty-input {
+    width: 38px !important;
+    height: 32px;
+    font-size: 0.86rem !important;
+  }
+
+  .rule-card summary {
+    padding: 11px 12px;
+    font-size: 0.86rem;
+  }
+
+  .rule-body {
+    padding: 10px 12px;
+  }
+
+  .ev-field {
+    width: 36%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .decision-btn-row .btn {
+    min-height: 44px;
+    font-size: 0.94rem;
+  }
+
+  .decision-locked-head {
+    flex-wrap: wrap;
+  }
+
+  /* Modals */
+  .modal-backdrop {
+    padding: 8px;
+    align-items: flex-end;
+  }
+
+  .modal {
+    max-height: 92dvh;
+    border-radius: 14px;
+  }
+
+  .modal-claim {
+    max-height: 94dvh;
+  }
+
+  .claim-modal-head {
+    padding: 12px 14px;
+    align-items: flex-start;
+  }
+
+  .claim-modal-viewer {
+    padding: 12px 14px;
+  }
+
+  .claim-modal-side {
+    padding: 14px;
+  }
+
+  .preview-wrap-modal {
+    height: 42vh;
+    min-height: 240px;
+    max-height: 340px;
+  }
+
+  .meta-kv-row {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+
+  .dropzone {
+    padding: 18px 14px;
+  }
+
+  .dropzone-buttons {
+    flex-wrap: wrap;
+    justify-content: center;
+    width: 100%;
+  }
+
+  .modal-actions {
+    flex-direction: column-reverse;
+    gap: 8px;
+  }
+
+  .modal-actions .btn {
+    width: 100%;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 440px) {
+  #voice-assistant-btn:not(.recording):not(:disabled) #voice-assistant-label {
+    display: none;
+  }
+
+  #voice-assistant-btn:not(.recording):not(:disabled) {
+    padding: 7px 9px;
+  }
 }
