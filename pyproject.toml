@@ -13,4 +13,6 @@ dependencies = [
     "python-multipart>=0.0.12",
     "reportlab>=4.2.0",
     "httpx>=0.28.0",
+    "google-cloud-firestore>=2.19.0",
+    "google-cloud-storage>=2.18.0",
 ]

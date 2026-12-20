@@ -9,6 +9,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     local_data_dir: Path = Path(".local_data")
+    storage_backend: str = "local"  # "local" (SQLite + disk) or "gcp" (Firestore + GCS)
+    gcs_bucket_name: str = ""
+    gcp_project_id: str = ""
+    firestore_database: str = "(default)"
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"

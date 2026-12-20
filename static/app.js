@@ -1584,6 +1584,7 @@
   let livePlayCtx = null;
   let liveNextPlayTime = 0;
   let liveActiveSources = [];
+  let liveSpeakingUntil = 0;
   let liveInText = "";
   let liveOutText = "";
   let liveTurnDone = false;
@@ -1595,7 +1596,10 @@
       } catch {}
     });
     liveActiveSources = [];
+    liveSpeakingUntil = 0;
     if (livePlayCtx) liveNextPlayTime = livePlayCtx.currentTime;
+    const stopBtn = $("assistant-stop-btn");
+    if (stopBtn) stopBtn.classList.add("hidden");
   }
 
   function schedulePcm24k(arrayBuffer) {
@@ -1617,9 +1621,17 @@
     const startAt = Math.max(livePlayCtx.currentTime + 0.02, liveNextPlayTime);
     src.start(startAt);
     liveNextPlayTime = startAt + buffer.duration;
+    const remainingMs = Math.max(0, (liveNextPlayTime - livePlayCtx.currentTime) * 1000);
+    liveSpeakingUntil = Math.max(liveSpeakingUntil, performance.now() + remainingMs + 350);
     liveActiveSources.push(src);
+    const stopBtn = $("assistant-stop-btn");
+    if (stopBtn) stopBtn.classList.remove("hidden");
     src.onended = () => {
       liveActiveSources = liveActiveSources.filter((s) => s !== src);
+      if (!liveActiveSources.length) {
+        liveSpeakingUntil = Math.max(liveSpeakingUntil, performance.now() + 300);
+        if (stopBtn) stopBtn.classList.add("hidden");
+      }
     };
   }
 
@@ -1688,7 +1700,12 @@
 
     try {
       liveMicStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
       });
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1725,17 +1742,21 @@
           liveMicCtx = new (window.AudioContext || window.webkitAudioContext)();
           const source = liveMicCtx.createMediaStreamSource(liveMicStream);
           liveMicProcessor = liveMicCtx.createScriptProcessor(4096, 1, 1);
+          const muteGain = liveMicCtx.createGain();
+          muteGain.gain.value = 0;
           liveMicProcessor.onaudioprocess = (e) => {
-            if (liveWs && liveWs.readyState === WebSocket.OPEN) {
-              const pcm = downsampleTo16kPcm(
-                e.inputBuffer.getChannelData(0),
-                liveMicCtx.sampleRate
-              );
-              liveWs.send(pcm);
-            }
+            if (!liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+            // Echo gate: avoid streaming speaker playback back into Gemini VAD on laptops with weak AEC
+            if (liveActiveSources.length > 0 || performance.now() < liveSpeakingUntil) return;
+            const pcm = downsampleTo16kPcm(
+              e.inputBuffer.getChannelData(0),
+              liveMicCtx.sampleRate
+            );
+            liveWs.send(pcm);
           };
           source.connect(liveMicProcessor);
-          liveMicProcessor.connect(liveMicCtx.destination);
+          liveMicProcessor.connect(muteGain);
+          muteGain.connect(liveMicCtx.destination);
         } else if (msg.type === "interrupted") {
           clearLivePlayback();
           liveOutText = "";
@@ -1862,6 +1883,8 @@
             }
           } else if (msg.action === "download_report") {
             triggerReportDownload(msg.claim_id || state.activeClaim?.claim_id);
+          } else if (msg.action === "stop_assistant") {
+            stopLiveAssistant();
           } else if (msg.action === "confirm_decision" && state.activeClaim && state.pendingDecisionVerdict) {
             const modalOpen = !$("decision-modal").classList.contains("hidden");
             if (modalOpen) {

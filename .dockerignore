@@ -11,5 +11,6 @@ __pycache__
 *.log
 .DS_Store
 
-# Exclude raw sample PDFs (already seeded into .local_data/) to keep the image small and fast
+# Exclude local SQLite/blobs and raw sample PDFs (Cloud Run uses Firestore + GCS)
+.local_data
 sample_documents

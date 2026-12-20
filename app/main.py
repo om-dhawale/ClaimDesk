@@ -83,7 +83,17 @@ _extractor_instance: DocumentExtractor | None = None
 def get_storage() -> StorageBackend:
     global _storage_instance
     if _storage_instance is None:
-        _storage_instance = LocalStorageBackend(get_settings().local_data_dir)
+        settings = get_settings()
+        if settings.storage_backend.strip().lower() == "gcp":
+            from app.storage.gcp import GCPStorageBackend
+
+            _storage_instance = GCPStorageBackend(
+                bucket_name=settings.gcs_bucket_name,
+                project_id=settings.gcp_project_id or None,
+                firestore_database=settings.firestore_database,
+            )
+        else:
+            _storage_instance = LocalStorageBackend(settings.local_data_dir)
     return _storage_instance
 
 
@@ -341,6 +351,7 @@ def health(
 ):
     return {
         "status": "ok",
+        "storage_backend": settings.storage_backend.strip().lower(),
         "gemini_configured": extractor.configured,
         "gemini_model": settings.gemini_model,
     }
@@ -1089,9 +1100,11 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
     )
     system_prompt = (
         "You are ClaimDesk Live Voice Copilot for a health insurance claims adjuster. "
-        "Always detect and reply in the same language the adjuster speaks (including Hindi, "
-        "Hinglish, regional Indian languages, or any other language); when drafting a "
-        "policyholder note, write it in English unless the adjuster requests another language. "
+        "Always default to clear, natural English. Only switch to another language (such as Hindi "
+        "or another language) if the adjuster clearly speaks full sentences in that language or "
+        "explicitly asks you to speak in that language; never switch away from English based on "
+        "Indian names, accents, or brief noise. When drafting a policyholder note, write it in "
+        "English unless the adjuster requests another language. "
         "Answer spoken questions accurately, concisely (1-3 sentences), and conversationally "
         "using ONLY the structured claims data and tool results. Never invent claims, numbers, "
         "or policy rules. "
@@ -1109,8 +1122,9 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         "(open_claim), asks to view a specific PDF/image (show_document), asks to include/exclude "
         "or change quantity of a billed line item or reset payout (update_line_item), asks to "
         "download the PDF report (download_report), asks to cancel an open decision modal "
-        "(cancel_decision), or asks to approve, reject, or request more info on the open claim "
-        "(prepare_decision). "
+        "(cancel_decision), asks to approve, reject, or request more info on the open claim "
+        "(prepare_decision), or asks you to stop, stop listening, close, or end the voice "
+        "session (stop_assistant). "
         "When asked what you can do, summarize your capabilities concisely in plain, natural "
         "language without ever saying internal tool or function names: answering questions about "
         "claims, rules, payouts, and alerts; filtering or searching the queue; opening any "
@@ -1331,6 +1345,13 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                         "Submit and finalize the currently open decision modal. ONLY call this "
                         "after `prepare_decision` has opened the modal and the adjuster has "
                         "explicitly confirmed."
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="stop_assistant",
+                    description=(
+                        "Stop and close the Live Voice Assistant session when the adjuster says "
+                        "'stop', 'stop listening', 'turn off', 'close voice assistant', or 'goodbye'."
                     ),
                 ),
             ]
@@ -1627,6 +1648,11 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                                     {"type": "ui_action", "action": "confirm_decision"}
                                 )
                                 result = {"status": "decision_submitted"}
+                    elif name == "stop_assistant":
+                        await websocket.send_json(
+                            {"type": "ui_action", "action": "stop_assistant"}
+                        )
+                        result = {"status": "assistant_stopped"}
                     else:
                         result = {"error": f"Unknown tool '{name}'."}
                     responses.append(

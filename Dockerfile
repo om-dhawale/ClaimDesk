@@ -15,7 +15,6 @@ RUN uv sync --no-dev --no-install-project
 
 COPY app ./app
 COPY static ./static
-COPY .local_data ./.local_data
 
 EXPOSE 8080
 
