@@ -1,30 +1,80 @@
 # ClaimDesk
 
-Human-in-the-loop **Outpatient (OPD) medical reimbursement triage and adjudication** platform built for health insurance claims adjusters and policyholders.
+**Human-in-the-loop Outpatient (OPD) Medical Reimbursement Triage & Adjudication Platform**
+
+[![Live Demo](https://img.shields.io/badge/Live%20App-Cloud%20Run%20(asia--south1)-2563eb?style=for-the-badge&logo=googlecloud&logoColor=white)](https://claimdesk-418882518156.asia-south1.run.app/)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Gemini AI](https://img.shields.io/badge/Gemini-4%20Hydrogen%20%26%20Live%20API-8E75B2?style=for-the-badge&logo=google&logoColor=white)](https://ai.google.dev/)
+[![Firestore & GCS](https://img.shields.io/badge/GCP-Firestore%20%2B%20Cloud%20Storage-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white)](https://cloud.google.com/)
+
+> **Live Deployment:** [https://claimdesk-418882518156.asia-south1.run.app/](https://claimdesk-418882518156.asia-south1.run.app/)
+
+Health insurance claim teams cannot trust a black-box LLM to calculate payouts or approve reimbursements. **ClaimDesk** enforces a strict architectural boundary between **AI perception** (document segregation, citation-backed extraction, visual forensics, and live voice assistance) and **deterministic Python adjudication** (exact `decimal.Decimal` arithmetic, ISO-8601 date rules, and auditable 6-rule triage)—keeping a human Claims Adjuster in full control of every final decision.
 
 ---
 
-## Core Architecture
+## Architecture
 
-ClaimDesk enforces a strict boundary between **AI perception** and **deterministic adjudication** so no black-box LLM ever decides a claim payout:
+```mermaid
+flowchart LR
+    UI["Web App (Desktop & Mobile)<br/>Policyholder Portal & Adjuster Workbench"]
+    API["FastAPI Backend<br/>Google Cloud Run (asia-south1)"]
+    AI["Gemini AI (google-genai)<br/>• File Segregation & Extraction (gemini-4-hydrogen)<br/>• Visual Tampering Forensics<br/>• Real-Time Voice Copilot (gemini-live-1)"]
+    RULES["Pure Python Rule Engine<br/>(app/rules/engine.py)<br/>• 6 Deterministic OPD Checks<br/>• Exact Decimal Payout Math<br/>• Duplicate Invoice & Metadata Forensics"]
+    FS[("Cloud Firestore<br/>Customers, Policies, Claims")]
+    GCS[("Cloud Storage (GCS)<br/>Private Policy/Claim PDFs & Images")]
 
-1. **AI Extraction & Forensics (`google-genai` / `gemini-4-hydrogen`):**
-   - Automatically segregates messy multi-file claim uploads into `prescription`, `bill`, or `other`.
-   - Extracts structured policy, prescription, and bill fields with **verbatim source quotes and page numbers** — never guessing missing or illegible values.
-   - Runs visual document authenticity inspection (font inconsistencies, whiteout patches, digital edits).
-2. **Deterministic Python Rule Engine (`app/rules/engine.py`):**
-   - Pure Python with `decimal.Decimal` math and ISO-8601 dates — zero LLM or storage imports.
-   - Evaluates all **6 OPD adjudication checks** on every claim:
-     1. Policy Active & Waiting Period
-     2. Bill Arithmetic Verification
-     3. Prescription-to-Bill Date Window
-     4. Medicine & Quantity Match
-     5. Mandatory Document Details & Patient Identity
-     6. Co-Pay & Sub-Limit Payout Calculation
-   - Cross-claim **Duplicate Invoice Detection** and **PDF/Image Metadata Forensics** (`app/services/forensics.py`).
-3. **Multilingual Gemini Live Voice Copilot (`gemini-live-1`):**
-   - Real-time WebSocket voice assistant (`WS /api/assistant/live`) grounded in the live claims queue and active claim.
-   - Hands-free tools to navigate customers, claims, and document previews, edit line-item quantities, export PDF reports, and draft/confirm adjuster decisions.
+    UI <-->|"HTTPS + WebSocket (/api/assistant/live)"| API
+    API -->|"Documents + Verbatim Quote Schema"| AI
+    API -->|"Structured Extractions"| RULES
+    API <-->|"Records (StorageBackend)"| FS
+    API <-->|"Authenticated Proxy Previews"| GCS
+```
+
+- **Strict AI vs. Rule Boundary:** Gemini never performs arithmetic, waiting-period date math, or final triage verdicts—every extracted field returns `{ value, status: "found"|"missing"|"illegible", source_quote, page_number }`.
+- **Stateless Cloud Run Container:** Built directly from GitHub (`main`) via Cloud Build, with persistent storage in **Cloud Firestore** + **Cloud Storage (GCS)** (and automatic fallback to local SQLite for zero-config local development).
+
+---
+
+## Product Screenshots
+
+### 1. Claims Adjuster Queue & KPI Triage
+Real-time KPI filter cards (`Pending Review`, `Fast-Track`, `Needs Info`, `Flagged`), search, status filters, and customer drill-down.
+
+![Adjuster Claims Queue](docs/images/adjuster-queue.png)
+
+### 2. Split-Screen Adjudication Workbench & Tampering Forensics
+Segregated document tabs (`Policy`, `Prescription`, `Bill`, `Other`), automated **Document Authenticity Alerts** (metadata + visual tampering detection), live **Reimbursement Breakdown**, and interactive **Line-Item Audit** (`Cap to Rx` quantity steppers).
+
+![Split-Screen Adjudication Workbench](docs/images/adjuster-workbench.png)
+
+### 3. Deterministic Rule Checks, Verbatim Source Evidence & Final Decision
+All 6 rule checks always execute and link directly to **verbatim source quotes and page numbers** in the uploaded documents, followed by permanently locked `Approve` / `Request More Info` / `Reject` controls.
+
+![Deterministic Rule Checks and Source Citations](docs/images/rule-checks-citations.png)
+
+### 4. Mobile-Optimized Experience
+Responsive phone layout with single-row header, compact Voice Assistant trigger, 2×2 KPI grid, and touch-friendly stacked cards.
+
+<p align="center">
+  <img src="docs/images/mobile-view.png" alt="ClaimDesk Mobile View" width="320" />
+</p>
+
+---
+
+## Deterministic 6-Rule Adjudication Matrix
+
+**Precedence:** `Escalate to Adjuster` > `Request More Info` > `Fast-Track Approve` *(all 6 checks always execute and return).*
+
+| # | Check | Deterministic Rule | `NEEDS_INFO` | `ESCALATE` |
+|---|---|---|---|---|
+| **1** | **Policy & Waiting Period** | `start <= bill_date <= end`, `bill_date >= start + waiting_days`, `opd_covered == true` | Missing/illegible dates, waiting period, or bill | Expired/inactive policy, no OPD cover, or inside waiting period |
+| **2** | **Bill Arithmetic** | `qty × unit_price ≈ line_total`; `sum − discount + tax ≈ total` (`≤ 1.00` tolerance) | Missing/illegible amounts or no bill | Discrepancy `> 1.00` |
+| **3** | **Prescription–Bill Date Window** | `prescription_date <= bill_date <= prescription_date + 7 days` | Missing/illegible dates or missing Rx/bill | Bill dated before prescription or `> 7` days after |
+| **4** | **Medicine & Quantity Match** | Billed medicines match prescribed items with `billed_qty <= rx_qty` (consumables excluded) | Illegible medicine line or missing Rx/bill | Unprescribed item, over-dispensed quantity, or substitution |
+| **5** | **Mandatory Details & Identity** | Doctor signature present, invoice #, doctor, vendor, and matching `patient_name` | Missing/illegible signature or required field | Clear `patient_name` mismatch |
+| **6** | **Co-Pay & Sub-Limit Payout** | `eligible = sum(covered)` → `eligible × (1 − copay%)` → `min(after_copay, sublimit)` | Missing/illegible financial field | Currency mismatch |
 
 ---
 
@@ -32,78 +82,124 @@ ClaimDesk enforces a strict boundary between **AI perception** and **determinist
 
 ### Claims Adjuster Workbench
 - **Queue Drill-Down:** KPI-filtered `Customers → Customer's Claims → Split-Screen Workbench`.
-- **Document Forensics & Citations:** Segregated document preview tabs with clickable, grouped `Source Evidence` citations, duplicate-invoice flags, and metadata/visual tampering alerts.
-- **Interactive Line-Item Audit:** Toggle line items, adjust approved quantities (`Cap to Rx`), recalculate partial payouts live, or `Reset Payout`.
-- **Adjudication & Reporting:** Permanent `Approved` / `Rejected` locking, `Request More Info` loop, and downloadable **PDF Adjudication Report** (`GET /api/claims/{claim_id}/report`).
+- **AI Segregation & Citations:** Drop messy multi-file claim folders—Gemini automatically separates prescriptions, bills, and other files and extracts verbatim source quotes with page numbers.
+- **Fraud & Tampering Forensics:** Cross-claim **Duplicate Invoice Detection**, PDF/image metadata forensics (e.g., Photoshop/Canva signatures, multiple `%%EOF` markers), and visual authenticity inspection.
+- **Interactive Line-Item Audit:** Include/exclude items, adjust approved quantities (`Cap to Rx`), recalculate partial payouts live with `Decimal` precision, or `Reset Payout`.
+- **Hands-Free Gemini Live Voice Copilot (`WS /api/assistant/live`):** Real-time voice assistant grounded in the live queue and open claim—navigates customers/claims/document tabs, edits line items, downloads PDF reports, drafts & confirms decisions, and stops on voice command.
+- **PDF Adjudication Report:** One-click downloadable **PDF Adjudication Report** (`GET /api/claims/{claim_id}/report`) via ReportLab.
 
 ### Policyholder Portal
-- Local customer registration & login (`PBKDF2-SHA256` password hashing + `HttpOnly` HMAC session cookies).
+- Local customer registration & login (`PBKDF2-SHA256` hashing + `HttpOnly` HMAC cookies).
 - Save multiple Policy PDFs with automatic term extraction.
 - Drag-and-drop file or folder claim submission with non-blocking background processing.
-- Missing-document resubmission flow (internal AI triage flags remain hidden until adjudicated).
+- Missing-document resubmission flow (`Request More Info` → upload additional files → automatic re-evaluation), while internal AI triage flags stay hidden until an adjuster adjudicates the claim.
 
 ---
 
-## Tech Stack
+## Tech Stack & Project Structure
 
 - **Backend:** Python 3.11+, FastAPI, Pydantic v2, Uvicorn (`uv`)
-- **AI Models:** Google Gemini (`google-genai`) — structured extraction, visual forensics, and Gemini Live API voice copilot
-- **Storage:** SQLite + local filesystem blobs (`.local_data/`) isolated behind `app/storage/`
-- **Frontend:** Vanilla HTML, CSS, and modular ES JS (`static/`)
-- **PDF Reports:** ReportLab
+- **AI Models:** Google Gemini (`google-genai`) — `gemini-4-hydrogen` (structured extraction & visual forensics) and `gemini-live-1` (real-time WebSocket voice copilot)
+- **Cloud Persistence:** Google Cloud Firestore (Native) + Google Cloud Storage (GCS), with local SQLite + disk fallback
+- **Frontend:** Vanilla HTML, CSS, and modular JS (`static/`), desktop & mobile responsive
+- **PDF Generation:** ReportLab
+
+```text
+ClaimDesk/
+├── app/
+│   ├── main.py                # FastAPI routes, RBAC, WebSocket Live Voice Copilot
+│   ├── config.py              # Pydantic Settings (local + GCP env config)
+│   ├── models.py              # Pydantic v2 schemas (ExtractedField, Claims, Policies)
+│   ├── auth.py                # PBKDF2-SHA256 password hashing & HMAC HttpOnly cookies
+│   ├── rules/
+│   │   └── engine.py          # Pure deterministic 6-rule engine (Decimal + ISO dates)
+│   ├── services/
+│   │   ├── extractor.py       # Gemini segregation, citation extraction & visual forensics
+│   │   ├── forensics.py       # PDF/image metadata & cross-claim duplicate detection
+│   │   └── report.py          # ReportLab PDF adjudication report generator
+│   └── storage/
+│       ├── base.py            # StorageBackend protocol
+│       ├── local.py           # Local SQLite + disk blob backend (default for dev)
+│       └── gcp.py             # Cloud Firestore + Cloud Storage backend (Cloud Run)
+├── static/
+│   ├── index.html             # Single-page Policyholder & Adjuster UI
+│   ├── styles.css             # Desktop + mobile-responsive stylesheet
+│   └── app.js                 # Frontend state, Line-Item Audit & Live Voice audio client
+├── scripts/
+│   └── migrate_local_to_gcp.py # One-time SQLite/blobs -> Firestore/GCS migration tool
+├── sample_documents/          # 5 synthetic policyholders, 9 policies, 17 claim scenarios
+├── Dockerfile                 # Stateless Cloud Run container image
+└── pyproject.toml             # uv dependencies
+```
 
 ---
 
-## Local Setup & Run
+## Local Development Setup
 
 1. **Install dependencies:**
    ```bash
    uv sync
    ```
-
 2. **Configure environment:**
-   Copy `.env.example` to `.env` and add your `GEMINI_API_KEY`:
    ```bash
    cp .env.example .env
+   # Add your GEMINI_API_KEY inside .env
    ```
-
-3. **Start the server:**
+3. **Run the server:**
    ```bash
    uv run uvicorn app.main:app --reload --port 8080
    ```
-
-4. **Open the app:**
-   Visit `http://127.0.0.1:8080`
-   - **Policyholders:** Register on the Sign In / Register screen.
-   - **Adjuster:** Switch to the **Adjuster** tab (default credentials in `.env.example`: `reviewer` / `reviewer123`).
+4. **Open `http://127.0.0.1:8080`:**
+   - **Policyholders:** Register a new account under the **Policyholder** tab.
+   - **Claims Adjuster:** Switch to the **Adjuster** tab (default credentials in `.env.example`: `reviewer` / `reviewer123`).
 
 ---
 
-## Deploying to Google Cloud Run
+## Deploying to Google Cloud Run (GitHub Continuous Deployment)
 
-ClaimDesk includes a production-ready `Dockerfile` and `.dockerignore` for single-command deployment to **Google Cloud Run** (with automatic HTTPS for microphone/WebSocket support):
+ClaimDesk deploys as a **stateless container** on **Cloud Run** backed by **Cloud Firestore** + **Cloud Storage (GCS)** so every `git push` to `main` builds and deploys automatically with zero data loss:
 
+1. **Create Firestore (Native mode):** In GCP Console → **Firestore** → Create Database (**Standard edition**, ID `(default)`, region `asia-south1`).
+2. **Create a Private GCS Bucket:** In GCP Console → **Cloud Storage → Buckets** → Create bucket in `asia-south1` with **Uniform** access and **Public access prevention** enabled.
+3. **Connect GitHub in Cloud Run:**
+   - **Cloud Run → Create Service → Continuously deploy from a repository** → select this repo (`^main$`, Build Type: **Dockerfile** `/Dockerfile`).
+   - Region: **`asia-south1`**, Allow public access, Memory **`512 MiB`**, Request timeout **`3600`** seconds.
+   - Add environment variables: `STORAGE_BACKEND=gcp`, `GCS_BUCKET_NAME=<your-bucket>`, `GEMINI_API_KEY=<your-key>`, `SESSION_SECRET=<32-byte-random-string>`.
+4. **Verify:** Visit `<your-cloud-run-url>/api/health` and confirm `"storage_backend": "gcp"`.
+
+*(Optional)* To migrate existing local `.local_data/` records & PDFs into Firestore + GCS once:
 ```bash
-gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
-
-SESSION_SECRET=$(openssl rand -hex 32)
-GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
-
-gcloud run deploy claimdesk \
-  --source . \
-  --region asia-south1 \
-  --allow-unauthenticated \
-  --min-instances 1 \
-  --max-instances 1 \
-  --memory 512Mi \
-  --timeout 3600 \
-  --set-env-vars "GEMINI_API_KEY=${GEMINI_API_KEY},SESSION_SECRET=${SESSION_SECRET}"
+GCS_BUCKET_NAME=<your-bucket> PYTHONPATH=. python3 scripts/migrate_local_to_gcp.py
 ```
 
-> **Note on production persistence:** For a long-running multi-instance production deployment, swap `app/storage/local.py` for a managed database (Cloud SQL / Firestore) + Cloud Storage bucket, and store `GEMINI_API_KEY` / `SESSION_SECRET` in GCP Secret Manager.
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `STORAGE_BACKEND` | `local` | `local` (SQLite + disk) or `gcp` (Firestore + GCS) |
+| `GCS_BUCKET_NAME` | `""` | GCS bucket name (required when `STORAGE_BACKEND=gcp`) |
+| `GCP_PROJECT_ID` | `""` | Optional GCP project ID (auto-detected on Cloud Run) |
+| `FIRESTORE_DATABASE` | `(default)` | Firestore database ID |
+| `GEMINI_API_KEY` | `""` | Google Gemini API key (required for extraction & Live Voice) |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | Primary extraction/forensics model |
+| `GEMINI_LIVE_MODEL` | `gemini-live-1` | Primary real-time Voice Copilot model |
+| `SESSION_SECRET` | `change-this-session-secret` | Secret key for HMAC-signed `HttpOnly` session cookies |
+| `REVIEWER_USERNAME` | `reviewer` | Claims Adjuster username |
+| `REVIEWER_PASSWORD` | `reviewer123` | Claims Adjuster password *(override with a strong password in production)* |
+
+---
+
+## Security & Data Hygiene
+
+- **Zero-Guessing Evidence Policy:** Every extracted field carries verbatim quotes and page numbers; missing/blurry values are explicitly flagged rather than hallucinated.
+- **Role Isolation:** Policyholders can only access their own policies/claims and never see internal AI triage flags before adjudication.
+- **Authenticated Document Proxy:** All PDF/image previews stream through authenticated backend endpoints—GCS buckets remain completely private.
+- **Auth & Input Safety:** PBKDF2-SHA256 password hashing, constant-time `hmac.compare_digest` checks, `HttpOnly` + `SameSite=Lax` cookies, MIME allowlists (`8 MB`/file, `24 MB` total), path-traversal guards, parameterized queries, and PII-safe logging.
 
 ---
 
 ## Sample Documents
 
-Synthetic policies and realistic OPD claim packets for **5 policyholders (9 policies, 17 claim scenarios)** are included in `sample_documents/` organized as `Customer / Policy / policy.pdf + claims / <packet>/`. Scenarios cover clean fast-track visits, multi-visit folders, missing signatures, missing prescriptions, over-dispensed/OTC items, expired and waiting-period policies, non-OPD policies, and digitally tampered pharmacy bills.
+Synthetic policies and realistic OPD claim packets for **5 policyholders (9 policies, 17 claim scenarios)** are included in `sample_documents/`—covering clean fast-track visits, multi-visit folders, missing signatures, missing prescriptions, over-dispensed/OTC items, expired and waiting-period policies, non-OPD policies, and digitally tampered pharmacy bills.
