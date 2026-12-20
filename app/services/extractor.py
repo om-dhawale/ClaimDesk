@@ -8,11 +8,19 @@ check waiting periods, or assign triage verdicts.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
+import re
+import subprocess
+import tempfile
 import time
+import zlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeVar
 
+import httpx
 from pydantic import BaseModel
 
 from app.config import Settings
@@ -104,17 +112,122 @@ class SegregatedFile:
     authenticity: DocumentAuthenticity | None = None
 
 
+_GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+_RETRYABLE_STATUS_CODES = {401, 403, 404, 408, 429, 500, 502, 503, 504}
+_RETRYABLE_MARKERS = (
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "not found",
+    "permission",
+    "expired",
+    "unavailable",
+    "overloaded",
+    "model_not_found",
+    "model_decommissioned",
+    "429",
+    "403",
+    "404",
+    "503",
+)
+
+
+def _is_retryable_provider_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(code, int) and code in _RETRYABLE_STATUS_CODES:
+        return True
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "status_code", None) in _RETRYABLE_STATUS_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _RETRYABLE_MARKERS)
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def _render_pdf_to_jpeg_data_urls(data: bytes, max_pages: int = 5) -> list[str]:
+    """Render up to `max_pages` of a PDF into JPEG data URLs using pdftoppm."""
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pdf_path = tmp / "input.pdf"
+            out_prefix = tmp / "page"
+            pdf_path.write_bytes(data)
+            proc = subprocess.run(
+                [
+                    "pdftoppm",
+                    "-jpeg",
+                    "-r",
+                    "140",
+                    "-f",
+                    "1",
+                    "-l",
+                    str(max_pages),
+                    str(pdf_path),
+                    str(out_prefix),
+                ],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return []
+            urls: list[str] = []
+            for img_path in sorted(tmp.glob("page-*.jpg")):
+                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                urls.append(f"data:image/jpeg;base64,{b64}")
+            return urls
+    except Exception:
+        return []
+
+
+def _extract_pdf_text_fallback(data: bytes) -> str:
+    """Best-effort pure-Python text extraction from PDF FlateDecode streams."""
+    chunks: list[str] = []
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
+        raw_stream = match.group(1)
+        try:
+            decoded = zlib.decompress(raw_stream)
+        except Exception:
+            decoded = raw_stream
+        for tok in re.findall(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", decoded):
+            try:
+                text = tok.decode("latin-1").replace("\\(", "(").replace("\\)", ")").strip()
+                if text:
+                    chunks.append(text)
+            except Exception:
+                continue
+    return "\n".join(chunks)[:16000]
+
+
 class DocumentExtractor:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client = None
 
     @property
-    def configured(self) -> bool:
+    def has_gemini(self) -> bool:
         return bool(self.settings.gemini_api_key.strip())
 
+    @property
+    def has_groq(self) -> bool:
+        return bool(self.settings.groq_api_key.strip())
+
+    @property
+    def configured(self) -> bool:
+        return self.has_gemini or self.has_groq
+
     def _get_client(self):
-        if not self.configured:
+        if not self.has_gemini:
             raise RuntimeError(
                 "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in .env to process documents."
             )
@@ -124,8 +237,9 @@ class DocumentExtractor:
             self._client = genai.Client(api_key=self.settings.gemini_api_key.strip())
         return self._client
 
-    def _call_structured(
+    def _call_gemini(
         self,
+        model_name: str,
         data: bytes,
         mime_type: str,
         prompt: str,
@@ -135,7 +249,7 @@ class DocumentExtractor:
 
         client = self._get_client()
         response = client.models.generate_content(
-            model=self.settings.gemini_model,
+            model=model_name,
             contents=[
                 types.Part.from_bytes(data=data, mime_type=mime_type),
                 prompt,
@@ -147,6 +261,111 @@ class DocumentExtractor:
             ),
         )
         return schema.model_validate_json(response.text)
+
+    def _call_groq(
+        self,
+        model_name: str,
+        data: bytes,
+        mime_type: str,
+        prompt: str,
+        schema: type[ModelT],
+    ) -> ModelT:
+        schema_json = json.dumps(schema.model_json_schema(), separators=(",", ":"))
+        full_prompt = (
+            f"{prompt}\n\n"
+            "Return ONLY a single valid JSON object matching this exact JSON schema "
+            "(no markdown, no explanation):\n"
+            f"{schema_json}"
+        )
+
+        content_parts: list[dict] = [{"type": "text", "text": full_prompt}]
+        if mime_type.startswith("image/"):
+            b64 = base64.b64encode(data).decode("ascii")
+            content_parts.append(
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}}
+            )
+        elif mime_type == "application/pdf":
+            page_urls = _render_pdf_to_jpeg_data_urls(data)
+            if page_urls:
+                for url in page_urls:
+                    content_parts.append({"type": "image_url", "image_url": {"url": url}})
+            else:
+                pdf_text = _extract_pdf_text_fallback(data)
+                if not pdf_text:
+                    raise RuntimeError("Unable to render PDF pages for Groq vision fallback.")
+                content_parts[0]["text"] = (
+                    f"{full_prompt}\n\nExtracted PDF text (page 1):\n{pdf_text}"
+                )
+        else:
+            raise RuntimeError(f"Unsupported MIME type for Groq fallback: {mime_type}")
+
+        resp = httpx.post(
+            _GROQ_CHAT_URL,
+            headers={
+                "Authorization": f"Bearer {self.settings.groq_api_key.strip()}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model_name,
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": content_parts}],
+            },
+            timeout=60.0,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        raw_content = body["choices"][0]["message"]["content"]
+        return schema.model_validate_json(_strip_json_fences(raw_content))
+
+    def _call_structured(
+        self,
+        data: bytes,
+        mime_type: str,
+        prompt: str,
+        schema: type[ModelT],
+    ) -> ModelT:
+        if not self.configured:
+            raise RuntimeError(
+                "No AI provider configured. Set GEMINI_API_KEY (and/or GROQ_API_KEY) in .env."
+            )
+
+        last_error: Exception | None = None
+
+        if self.has_gemini:
+            for model_name in self.settings.gemini_model_chain:
+                try:
+                    return self._call_gemini(model_name, data, mime_type, prompt, schema)
+                except Exception as exc:
+                    last_error = exc
+                    if _is_retryable_provider_error(exc):
+                        logger.warning(
+                            "provider=gemini model=%s action=fallback_next err_type=%s",
+                            model_name,
+                            type(exc).__name__,
+                        )
+                        continue
+                    raise
+
+        if self.has_groq:
+            for model_name in self.settings.groq_model_chain:
+                try:
+                    result = self._call_groq(model_name, data, mime_type, prompt, schema)
+                    logger.info("provider=groq model=%s action=extract_fallback_ok", model_name)
+                    return result
+                except Exception as exc:
+                    last_error = exc
+                    if _is_retryable_provider_error(exc):
+                        logger.warning(
+                            "provider=groq model=%s action=fallback_next err_type=%s",
+                            model_name,
+                            type(exc).__name__,
+                        )
+                        continue
+                    raise
+
+        assert last_error is not None
+        raise last_error
 
     async def extract_policy(
         self, *, policy_id: str, data: bytes, mime_type: str

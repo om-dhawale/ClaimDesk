@@ -650,10 +650,109 @@
       .join("");
   }
 
-  function notifyLiveContext(claimId) {
+  function liveScopeTag() {
+    if (state.activeClaim?.claim_id) return `${state.activeClaim.claim_id} + Queue`;
+    if (state.selectedCustomer?.name) return `${state.selectedCustomer.name}'s Claims`;
+    return "All Claims";
+  }
+
+  function notifyLiveContext() {
     if (liveWs && liveWs.readyState === WebSocket.OPEN) {
-      liveWs.send(JSON.stringify({ type: "context_update", claim_id: claimId || "" }));
+      liveWs.send(
+        JSON.stringify({
+          type: "context_update",
+          claim_id: state.activeClaim?.claim_id || "",
+          customer_key: state.selectedCustomer?.key || "",
+          customer_name: state.selectedCustomer?.name || "",
+          queue_status: state.queueStatus || "all",
+          queue_verdict: state.queueVerdict || "",
+          queue_search: state.queueSearch || "",
+        })
+      );
     }
+  }
+
+  function notifyLiveQueueRefresh(claimId) {
+    if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+      liveWs.send(JSON.stringify({ type: "queue_refresh", claim_id: claimId || "" }));
+    }
+  }
+
+  function notifyLiveAuditUpdate(info = {}) {
+    if (!liveWs || liveWs.readyState !== WebSocket.OPEN || !state.activeClaim) return;
+    const payoutVal =
+      state.adjustedPayout != null
+        ? state.adjustedPayout.toFixed(2)
+        : state.activeClaim.payout?.final_payout != null
+          ? Number(state.activeClaim.payout.final_payout).toFixed(2)
+          : null;
+    liveWs.send(
+      JSON.stringify({
+        type: "audit_update",
+        claim_id: state.activeClaim.claim_id,
+        matched_item: info.matched_item || null,
+        not_found: info.not_found || null,
+        available_items: info.available_items || null,
+        new_payout: payoutVal,
+        currency: state.activeClaim.payout?.currency || "",
+        reset_all: Boolean(info.reset_all),
+      })
+    );
+  }
+
+  function levenshtein(a, b) {
+    const m = a.length;
+    const n = b.length;
+    const dp = Array.from({ length: m + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= n; j++) dp[0][j] = j;
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        dp[i][j] = Math.min(
+          dp[i - 1][j] + 1,
+          dp[i][j - 1] + 1,
+          dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+        );
+      }
+    }
+    return dp[m][n];
+  }
+
+  function findAuditItem(query) {
+    const q = (query || "").trim().toLowerCase();
+    if (!q || !state.auditItems.length) return null;
+    // 1. Direct substring match
+    const sub = state.auditItems.find((it) => (it.desc || "").toLowerCase().includes(q));
+    if (sub) return sub;
+    // 2. Token overlap / prefix match
+    const qTokens = q.split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+    if (qTokens.length) {
+      const tokMatch = state.auditItems.find((it) => {
+        const dTokens = (it.desc || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+        return qTokens.some((qt) =>
+          dTokens.some((dt) => dt.startsWith(qt) || qt.startsWith(dt))
+        );
+      });
+      if (tokMatch) return tokMatch;
+      // 3. Edit-distance fallback for slight voice misspellings (e.g. "Azithromicin")
+      let best = null;
+      let bestDist = Infinity;
+      for (const it of state.auditItems) {
+        const dTokens = (it.desc || "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
+        for (const qt of qTokens) {
+          if (qt.length < 4) continue;
+          const maxDist = qt.length >= 7 ? 2 : 1;
+          for (const dt of dTokens) {
+            const dist = levenshtein(qt, dt);
+            if (dist <= maxDist && dist < bestDist) {
+              bestDist = dist;
+              best = it;
+            }
+          }
+        }
+      }
+      if (best) return best;
+    }
+    return null;
   }
 
   async function openClaimDetail(claimId, { notifyLive = true } = {}) {
@@ -664,7 +763,7 @@
       $("reviewer-queue-view").classList.add("hidden");
       $("reviewer-detail-view").classList.remove("hidden");
       renderClaimDetail(claim);
-      if (notifyLive) notifyLiveContext(claim.claim_id);
+      if (notifyLive) notifyLiveContext();
     } catch (err) {
       showError("app-error", err.message);
     }
@@ -1332,6 +1431,7 @@
       );
       state.activeClaim = updated;
       renderClaimDetail(updated);
+      notifyLiveQueueRefresh(updated.claim_id);
       return true;
     } catch (err) {
       showError(errBox, err.message);
@@ -1592,19 +1692,16 @@
       });
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const qs = state.activeClaim?.claim_id
-        ? `?claim_id=${encodeURIComponent(state.activeClaim.claim_id)}`
-        : "";
+      const params = new URLSearchParams();
+      if (state.activeClaim?.claim_id) params.set("claim_id", state.activeClaim.claim_id);
+      if (state.selectedCustomer?.key) params.set("customer_key", state.selectedCustomer.key);
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const ws = new WebSocket(`${proto}//${location.host}/api/assistant/live${qs}`);
       ws.binaryType = "arraybuffer";
       liveWs = ws;
       liveInText = "";
       liveOutText = "";
       liveTurnDone = false;
-
-      const scopeTag = state.activeClaim?.claim_id
-        ? `${state.activeClaim.claim_id} + Queue`
-        : "All Claims";
 
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -1621,7 +1718,7 @@
           btn.disabled = false;
           btn.classList.add("recording");
           lbl.textContent = "Live · Stop";
-          $("assistant-question").textContent = `Live Voice (${scopeTag}) — speak your question...`;
+          $("assistant-question").textContent = `Live Voice (${liveScopeTag()}) — speak your question...`;
           $("assistant-answer").textContent = "";
           $("assistant-panel").classList.remove("hidden");
 
@@ -1650,7 +1747,7 @@
             liveTurnDone = false;
           }
           liveInText = (liveInText + " " + msg.text).trim();
-          $("assistant-question").textContent = `You (${scopeTag}): "${liveInText}"`;
+          $("assistant-question").textContent = `You (${liveScopeTag()}): "${liveInText}"`;
         } else if (msg.type === "output_transcript") {
           if (liveTurnDone) {
             liveOutText = "";
@@ -1737,11 +1834,9 @@
                 state.adjustedPayout = null;
                 renderPayoutGrid(state.activeClaim, null);
                 renderAuditTable(state.activeClaim, false);
+                notifyLiveAuditUpdate({ reset_all: true });
               } else {
-                const q = (msg.item_name || "").toLowerCase();
-                const target = state.auditItems.find((it) =>
-                  (it.desc || "").toLowerCase().includes(q)
-                );
+                const target = findAuditItem(msg.item_name);
                 if (target) {
                   if (msg.quantity != null) {
                     applyAuditQty(target.id, Number(msg.quantity));
@@ -1755,7 +1850,13 @@
                     }
                     renderAuditTable(state.activeClaim, false);
                     recalcAdjustedPayout(state.activeClaim);
+                    notifyLiveAuditUpdate({ matched_item: target.desc });
                   }
+                } else {
+                  notifyLiveAuditUpdate({
+                    not_found: msg.item_name || "",
+                    available_items: state.auditItems.map((it) => it.desc),
+                  });
                 }
               }
             }
@@ -2182,6 +2283,7 @@
         p.classList.toggle("active", p.dataset.status === state.queueStatus);
       });
       renderReviewerQueue();
+      notifyLiveContext();
     });
   });
 
@@ -2192,12 +2294,16 @@
         p.classList.toggle("active", p.dataset.status === state.queueStatus);
       });
       renderReviewerQueue();
+      notifyLiveContext();
     });
   });
 
+  let queueSearchNotifyTimer = null;
   $("queue-search").addEventListener("input", (e) => {
     state.queueSearch = e.target.value || "";
     renderReviewerQueue();
+    clearTimeout(queueSearchNotifyTimer);
+    queueSearchNotifyTimer = setTimeout(() => notifyLiveContext(), 400);
   });
 
   $("queue-clear-btn").addEventListener("click", () => {
@@ -2209,6 +2315,7 @@
       p.classList.toggle("active", p.dataset.status === "all");
     });
     renderReviewerQueue();
+    notifyLiveContext();
   });
 
   $("refresh-queue-btn").addEventListener("click", loadReviewerQueue);
@@ -2216,6 +2323,7 @@
   $("queue-back-customers-btn").addEventListener("click", () => {
     state.selectedCustomer = null;
     renderReviewerQueue();
+    notifyLiveContext();
   });
 
   $("queue-list").addEventListener("click", (e) => {
@@ -2226,6 +2334,7 @@
         name: custRow.dataset.customerName,
       };
       renderReviewerQueue();
+      notifyLiveContext();
       return;
     }
     const row = e.target.closest("[data-open-claim]");
@@ -2236,7 +2345,7 @@
     state.activeClaim = null;
     $("reviewer-detail-view").classList.add("hidden");
     $("reviewer-queue-view").classList.remove("hidden");
-    notifyLiveContext(null);
+    notifyLiveContext();
     loadReviewerQueue();
   });
 
@@ -2281,6 +2390,7 @@
     item.included = val > 0;
     renderAuditTable(state.activeClaim, false);
     recalcAdjustedPayout(state.activeClaim);
+    notifyLiveAuditUpdate({ matched_item: item.desc });
   }
 
   $("line-items-wrap").addEventListener("click", (e) => {
@@ -2318,6 +2428,7 @@
       }
       renderAuditTable(state.activeClaim, false);
       recalcAdjustedPayout(state.activeClaim);
+      notifyLiveAuditUpdate({ matched_item: item.desc });
       return;
     }
 
@@ -2336,6 +2447,7 @@
     state.adjustedPayout = null;
     renderPayoutGrid(state.activeClaim, null);
     renderAuditTable(state.activeClaim, false);
+    notifyLiveAuditUpdate({ reset_all: true });
   });
 
   $("approve-btn").addEventListener("click", () => saveDecision("Approved", ""));

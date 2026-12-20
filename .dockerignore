@@ -1,0 +1,15 @@
+# Never upload secrets or local dev environments into Cloud Build / container images
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.log
+.DS_Store
+
+# Exclude raw sample PDFs (already seeded into .local_data/) to keep the image small and fast
+sample_documents

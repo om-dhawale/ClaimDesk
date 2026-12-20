@@ -990,11 +990,50 @@ def _serialize_claim_for_assistant(active: ClaimRecord) -> dict:
     }
 
 
+def _serialize_customer_claims_for_assistant(
+    summaries: list[ClaimSummary], customer_key: str
+) -> dict | None:
+    key_l = customer_key.strip().lower()
+    if not key_l:
+        return None
+    cust_claims = [
+        {
+            "claim_id": s.claim_id,
+            "customer_name": s.customer_name,
+            "policy_number": s.policy_number,
+            "triage_verdict": s.verdict,
+            "adjuster_status": s.adjuster_status,
+            "final_decision": s.final_verdict,
+            "payout": str(s.final_payout),
+            "currency": s.currency,
+            "created_at": s.created_at.strftime("%Y-%m-%d"),
+        }
+        for s in summaries
+        if (s.submitted_by or s.customer_name).lower() == key_l
+    ]
+    if not cust_claims:
+        return None
+    return {
+        "customer_key": key_l,
+        "customer_name": cust_claims[0]["customer_name"],
+        "claim_count": len(cust_claims),
+        "claims": cust_claims,
+    }
+
+
 def _build_adjuster_assistant_context(
-    storage: StorageBackend, active_claim_id: str | None
+    storage: StorageBackend,
+    active_claim_id: str | None,
+    active_customer_key: str | None = None,
 ) -> dict:
     summaries = storage.list_claims(limit=100)
+    current_view = (
+        "claim_detail"
+        if active_claim_id
+        else ("customer_claims" if active_customer_key else "all_customers")
+    )
     context_obj: dict = {
+        "current_view": current_view,
         "total_claims": len(summaries),
         "claims_queue": [
             {
@@ -1012,6 +1051,11 @@ def _build_adjuster_assistant_context(
             for s in summaries
         ],
     }
+
+    if active_customer_key:
+        cust_ctx = _serialize_customer_claims_for_assistant(summaries, active_customer_key)
+        if cust_ctx is not None:
+            context_obj["currently_open_customer"] = cust_ctx
 
     if active_claim_id:
         active = storage.get_claim(active_claim_id)
@@ -1035,9 +1079,13 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
 
     await websocket.accept()
     active_id = (websocket.query_params.get("claim_id") or "").strip() or None
+    active_customer_key = (
+        (websocket.query_params.get("customer_key") or "").strip().lower() or None
+    )
     storage = get_storage()
     context_json = json.dumps(
-        _build_adjuster_assistant_context(storage, active_id), separators=(",", ":")
+        _build_adjuster_assistant_context(storage, active_id, active_customer_key),
+        separators=(",", ":"),
     )
     system_prompt = (
         "You are ClaimDesk Live Voice Copilot for a health insurance claims adjuster. "
@@ -1046,7 +1094,15 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         "policyholder note, write it in English unless the adjuster requests another language. "
         "Answer spoken questions accurately, concisely (1-3 sentences), and conversationally "
         "using ONLY the structured claims data and tool results. Never invent claims, numbers, "
-        "or policy rules. Use your tools whenever the adjuster asks about another claim's details "
+        "or policy rules. "
+        "SCOPE RULE: Always respect the adjuster's current screen view (`current_view`, "
+        "`currently_open_customer`, `currently_open_claim`). When a specific customer's claims "
+        "window is open (`current_view='customer_claims'` or after `open_customer_claims` / "
+        "customer context update), resolve references like 'the flagged claim', 'the clean claim', "
+        "'the pending claim', or 'how many claims' ONLY against THAT customer's claims—never "
+        "across other customers—unless the adjuster explicitly asks about all customers or names "
+        "another customer. "
+        "Use your tools whenever the adjuster asks about another claim's details "
         "(get_claim_details), asks to filter or search the queue (filter_queue), asks to open a "
         "customer's claims list (open_customer_claims), asks to go back one screen (go_back), "
         "asks to return to the all-customers queue (show_all_customers), asks to open a claim "
@@ -1282,19 +1338,39 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
 
-    logger.info(
-        "action=live_assistant_connect model=%s claim_id=%s",
-        settings.gemini_live_model,
-        active_id or "all",
-    )
+    from contextlib import AsyncExitStack
+
+    live_model_used = settings.gemini_live_model
     try:
-        async with client.aio.live.connect(
-            model=settings.gemini_live_model, config=live_config
-        ) as live_session:
-            await websocket.send_json({"type": "ready"})
+        async with AsyncExitStack() as stack:
+            live_session = None
+            last_connect_exc: Exception | None = None
+            for candidate_model in settings.gemini_live_model_chain:
+                logger.info(
+                    "action=live_assistant_connect model=%s claim_id=%s",
+                    candidate_model,
+                    active_id or "all",
+                )
+                try:
+                    live_session = await stack.enter_async_context(
+                        client.aio.live.connect(model=candidate_model, config=live_config)
+                    )
+                    live_model_used = candidate_model
+                    break
+                except Exception as exc:
+                    last_connect_exc = exc
+                    logger.warning(
+                        "action=live_assistant_fallback model=%s err_type=%s",
+                        candidate_model,
+                        type(exc).__name__,
+                    )
+            if live_session is None:
+                raise last_connect_exc or RuntimeError("Unable to connect to any Gemini Live model.")
+
+            await websocket.send_json({"type": "ready", "model": live_model_used})
 
             async def handle_tool_calls(tool_call):
-                nonlocal active_id
+                nonlocal active_id, active_customer_key
                 responses = []
                 for call in tool_call.function_calls or []:
                     args = call.args or {}
@@ -1344,11 +1420,12 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                         else:
                             active_id = None
                             cust_key = (matched.submitted_by or matched.customer_name).lower()
+                            active_customer_key = cust_key
                             cust_claims = [
                                 {
                                     "claim_id": s.claim_id,
                                     "policy_number": s.policy_number,
-                                    "verdict": s.verdict,
+                                    "triage_verdict": s.verdict,
                                     "final_decision": s.final_verdict,
                                     "payout": str(s.final_payout),
                                     "currency": s.currency,
@@ -1366,19 +1443,45 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                             )
                             result = {
                                 "status": "opened_customer_claims",
+                                "current_view": "customer_claims",
                                 "customer_name": matched.customer_name,
                                 "claims": cust_claims,
                             }
                     elif name == "go_back":
-                        active_id = None
-                        await websocket.send_json({"type": "ui_action", "action": "go_back"})
-                        result = {"status": "navigated_back"}
+                        if active_id:
+                            active_id = None
+                            await websocket.send_json({"type": "ui_action", "action": "go_back"})
+                            if active_customer_key:
+                                cust_ctx = _serialize_customer_claims_for_assistant(
+                                    storage.list_claims(limit=100), active_customer_key
+                                )
+                                result = {
+                                    "status": "navigated_back",
+                                    "current_view": "customer_claims",
+                                    "currently_open_customer": cust_ctx,
+                                }
+                            else:
+                                result = {
+                                    "status": "navigated_back",
+                                    "current_view": "all_customers",
+                                }
+                        else:
+                            active_customer_key = None
+                            await websocket.send_json({"type": "ui_action", "action": "go_back"})
+                            result = {
+                                "status": "navigated_back",
+                                "current_view": "all_customers",
+                            }
                     elif name == "show_all_customers":
                         active_id = None
+                        active_customer_key = None
                         await websocket.send_json(
                             {"type": "ui_action", "action": "show_all_customers"}
                         )
-                        result = {"status": "showing_all_customers"}
+                        result = {
+                            "status": "showing_all_customers",
+                            "current_view": "all_customers",
+                        }
                     elif name == "open_claim":
                         cid = str(args.get("claim_id", "")).strip()
                         rec = storage.get_claim(cid)
@@ -1408,49 +1511,81 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                         )
                         result = {"status": "switched", "doc_key": dk}
                     elif name == "prepare_decision":
-                        verdict = str(args.get("verdict", "Request More Info")).strip()
-                        if verdict not in ("Approved", "Request More Info", "Rejected"):
-                            verdict = "Request More Info"
-                        note = str(args.get("note", "")).strip()
-                        await websocket.send_json(
-                            {
-                                "type": "ui_action",
-                                "action": "prepare_decision",
-                                "verdict": verdict,
-                                "note": note,
-                            }
-                        )
-                        result = {
-                            "status": "decision_modal_opened",
-                            "verdict": verdict,
-                            "note": note,
-                            "instruction": (
-                                "Ask the adjuster what reason/message they want to add."
-                                if not note and verdict in ("Rejected", "Request More Info")
-                                else "Read back the decision and ask the adjuster to confirm before calling confirm_decision."
-                            ),
-                        }
+                        if not active_id:
+                            result = {"error": "No claim is currently open."}
+                        else:
+                            rec = storage.get_claim(active_id)
+                            if (
+                                rec is not None
+                                and rec.adjuster_decision is not None
+                                and rec.adjuster_decision.final_verdict
+                                in ("Approved", "Fast-Track Approve", "Rejected")
+                            ):
+                                result = {
+                                    "error": (
+                                        f"Claim {active_id} is already finalized "
+                                        f"({rec.adjuster_decision.final_verdict}) and locked."
+                                    )
+                                }
+                            else:
+                                verdict = str(args.get("verdict", "Request More Info")).strip()
+                                if verdict not in ("Approved", "Request More Info", "Rejected"):
+                                    verdict = "Request More Info"
+                                note = str(args.get("note", "")).strip()
+                                await websocket.send_json(
+                                    {
+                                        "type": "ui_action",
+                                        "action": "prepare_decision",
+                                        "verdict": verdict,
+                                        "note": note,
+                                    }
+                                )
+                                result = {
+                                    "status": "decision_modal_opened",
+                                    "verdict": verdict,
+                                    "note": note,
+                                    "instruction": (
+                                        "Ask the adjuster what reason/message they want to add."
+                                        if not note and verdict in ("Rejected", "Request More Info")
+                                        else "Read back the decision and ask the adjuster to confirm before calling confirm_decision."
+                                    ),
+                                }
                     elif name == "update_line_item":
                         if not active_id:
                             result = {"error": "No claim is currently open."}
                         else:
-                            await websocket.send_json(
-                                {
-                                    "type": "ui_action",
-                                    "action": "update_line_item",
-                                    "item_name": str(args.get("item_name", "")).strip(),
+                            rec = storage.get_claim(active_id)
+                            if (
+                                rec is not None
+                                and rec.adjuster_decision is not None
+                                and rec.adjuster_decision.final_verdict
+                                in ("Approved", "Fast-Track Approve", "Rejected")
+                            ):
+                                result = {
+                                    "error": (
+                                        f"Claim {active_id} is already finalized "
+                                        f"({rec.adjuster_decision.final_verdict}) and locked; "
+                                        "line items cannot be edited."
+                                    )
+                                }
+                            else:
+                                await websocket.send_json(
+                                    {
+                                        "type": "ui_action",
+                                        "action": "update_line_item",
+                                        "item_name": str(args.get("item_name", "")).strip(),
+                                        "included": args.get("included"),
+                                        "quantity": args.get("quantity"),
+                                        "reset_all": bool(args.get("reset_all", False)),
+                                    }
+                                )
+                                result = {
+                                    "status": "updated_line_item",
+                                    "item_name": args.get("item_name"),
                                     "included": args.get("included"),
                                     "quantity": args.get("quantity"),
                                     "reset_all": bool(args.get("reset_all", False)),
                                 }
-                            )
-                            result = {
-                                "status": "updated_line_item",
-                                "item_name": args.get("item_name"),
-                                "included": args.get("included"),
-                                "quantity": args.get("quantity"),
-                                "reset_all": bool(args.get("reset_all", False)),
-                            }
                     elif name == "download_report":
                         if not active_id:
                             result = {"error": "No claim is currently open to export."}
@@ -1464,10 +1599,27 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                             )
                             result = {"status": "downloading_report", "claim_id": active_id}
                     elif name == "confirm_decision":
-                        await websocket.send_json(
-                            {"type": "ui_action", "action": "confirm_decision"}
-                        )
-                        result = {"status": "decision_submitted"}
+                        if not active_id:
+                            result = {"error": "No claim is currently open."}
+                        else:
+                            rec = storage.get_claim(active_id)
+                            if (
+                                rec is not None
+                                and rec.adjuster_decision is not None
+                                and rec.adjuster_decision.final_verdict
+                                in ("Approved", "Fast-Track Approve", "Rejected")
+                            ):
+                                result = {
+                                    "error": (
+                                        f"Claim {active_id} is already finalized "
+                                        f"({rec.adjuster_decision.final_verdict}) and locked."
+                                    )
+                                }
+                            else:
+                                await websocket.send_json(
+                                    {"type": "ui_action", "action": "confirm_decision"}
+                                )
+                                result = {"status": "decision_submitted"}
                     else:
                         result = {"error": f"Unknown tool '{name}'."}
                     responses.append(
@@ -1477,7 +1629,7 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                     await live_session.send_tool_response(function_responses=responses)
 
             async def browser_to_gemini():
-                nonlocal active_id
+                nonlocal active_id, active_customer_key
                 try:
                     while True:
                         msg = await websocket.receive()
@@ -1496,7 +1648,11 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                                 await live_session.send_realtime_input(audio_stream_end=True)
                             elif mtype == "context_update":
                                 new_cid = (data.get("claim_id") or "").strip() or None
+                                new_ckey = (
+                                    (data.get("customer_key") or "").strip().lower() or None
+                                )
                                 active_id = new_cid
+                                active_customer_key = new_ckey
                                 if new_cid:
                                     rec = storage.get_claim(new_cid)
                                     if rec is not None:
@@ -1519,21 +1675,163 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                                             ),
                                             turn_complete=False,
                                         )
+                                elif new_ckey:
+                                    q_status = (data.get("queue_status") or "all").strip()
+                                    q_verdict = (data.get("queue_verdict") or "").strip()
+                                    q_search = (data.get("queue_search") or "").strip().lower()
+                                    cust_ctx = _serialize_customer_claims_for_assistant(
+                                        storage.list_claims(limit=100), new_ckey
+                                    )
+                                    if cust_ctx is not None:
+                                        filtered_ids = [
+                                            c["claim_id"]
+                                            for c in cust_ctx["claims"]
+                                            if (q_status == "all" or c["adjuster_status"] == q_status)
+                                            and (not q_verdict or c["triage_verdict"] == q_verdict)
+                                            and (
+                                                not q_search
+                                                or q_search in c["claim_id"].lower()
+                                                or q_search in c["customer_name"].lower()
+                                                or q_search in (c["policy_number"] or "").lower()
+                                            )
+                                        ]
+                                        cust_ctx["active_filters"] = {
+                                            "status": q_status,
+                                            "verdict": q_verdict or "all",
+                                            "search": q_search,
+                                            "visible_claim_ids": filtered_ids,
+                                        }
+                                        cust_payload = json.dumps(cust_ctx, separators=(",", ":"))
+                                        await live_session.send_client_content(
+                                            turns=types.Content(
+                                                role="user",
+                                                parts=[
+                                                    types.Part(
+                                                        text=(
+                                                            "[Context update: Adjuster is now viewing "
+                                                            f"ONLY {cust_ctx['customer_name']}'s claims "
+                                                            f"window ({cust_ctx['claim_count']} claims, "
+                                                            f"{len(filtered_ids)} visible with current filters). "
+                                                            "Resolve references like 'the flagged claim', "
+                                                            "'the clean claim', or 'open the pending one' "
+                                                            "against THIS customer's visible claims only:]\n"
+                                                            f"{cust_payload}"
+                                                        )
+                                                    )
+                                                ],
+                                            ),
+                                            turn_complete=False,
+                                        )
                                 else:
+                                    q_status = (data.get("queue_status") or "all").strip()
+                                    q_verdict = (data.get("queue_verdict") or "").strip()
+                                    q_search = (data.get("queue_search") or "").strip().lower()
+                                    all_s = storage.list_claims(limit=100)
+                                    filtered_ids = [
+                                        s.claim_id
+                                        for s in all_s
+                                        if (q_status == "all" or s.adjuster_status == q_status)
+                                        and (not q_verdict or s.verdict == q_verdict)
+                                        and (
+                                            not q_search
+                                            or q_search in s.claim_id.lower()
+                                            or q_search in s.customer_name.lower()
+                                            or q_search in (s.policy_number or "").lower()
+                                        )
+                                    ]
+                                    filter_note = json.dumps(
+                                        {
+                                            "status": q_status,
+                                            "verdict": q_verdict or "all",
+                                            "search": q_search,
+                                            "visible_count": len(filtered_ids),
+                                            "visible_claim_ids": filtered_ids,
+                                        },
+                                        separators=(",", ":"),
+                                    )
                                     await live_session.send_client_content(
                                         turns=types.Content(
                                             role="user",
                                             parts=[
                                                 types.Part(
                                                     text=(
-                                                        "[Context update: Adjuster returned to "
-                                                        "the All Claims queue view.]"
+                                                        "[Context update: Adjuster is on the "
+                                                        "All Customers queue view. Active filters & "
+                                                        f"visible claims:]\n{filter_note}"
                                                     )
                                                 )
                                             ],
                                         ),
                                         turn_complete=False,
                                     )
+                            elif mtype == "queue_refresh":
+                                decided_cid = (data.get("claim_id") or "").strip()
+                                all_s = storage.list_claims(limit=100)
+                                summary = {
+                                    "total_claims": len(all_s),
+                                    "pending_count": sum(
+                                        1 for s in all_s if s.adjuster_status == "pending"
+                                    ),
+                                    "reviewed_count": sum(
+                                        1 for s in all_s if s.adjuster_status == "reviewed"
+                                    ),
+                                    "updated_claim": next(
+                                        (
+                                            {
+                                                "claim_id": s.claim_id,
+                                                "adjuster_status": s.adjuster_status,
+                                                "final_decision": s.final_verdict,
+                                                "payout": str(s.final_payout),
+                                                "currency": s.currency,
+                                            }
+                                            for s in all_s
+                                            if s.claim_id == decided_cid
+                                        ),
+                                        None,
+                                    ),
+                                }
+                                await live_session.send_client_content(
+                                    turns=types.Content(
+                                        role="user",
+                                        parts=[
+                                            types.Part(
+                                                text=(
+                                                    "[Context update: Claim decision saved. "
+                                                    "Updated live queue counts:]\n"
+                                                    f"{json.dumps(summary, separators=(',', ':'))}"
+                                                )
+                                            )
+                                        ],
+                                    ),
+                                    turn_complete=False,
+                                )
+                            elif mtype == "audit_update":
+                                audit_payload = json.dumps(
+                                    {
+                                        "claim_id": data.get("claim_id"),
+                                        "matched_item": data.get("matched_item"),
+                                        "not_found": data.get("not_found"),
+                                        "available_items": data.get("available_items"),
+                                        "new_payout": data.get("new_payout"),
+                                        "currency": data.get("currency"),
+                                        "reset_all": bool(data.get("reset_all", False)),
+                                    },
+                                    separators=(",", ":"),
+                                )
+                                await live_session.send_client_content(
+                                    turns=types.Content(
+                                        role="user",
+                                        parts=[
+                                            types.Part(
+                                                text=(
+                                                    "[Context update: Line-item audit table "
+                                                    f"updated on screen:]\n{audit_payload}"
+                                                )
+                                            )
+                                        ],
+                                    ),
+                                    turn_complete=False,
+                                )
                 except WebSocketDisconnect:
                     pass
 
@@ -1585,7 +1883,7 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        logger.exception("action=live_assistant_error model=%s", settings.gemini_live_model)
+        logger.exception("action=live_assistant_error model=%s", live_model_used)
         try:
             await websocket.send_json({"type": "error", "message": str(exc)})
             await websocket.close(code=1011)
