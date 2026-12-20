@@ -1047,12 +1047,13 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
         "Answer spoken questions accurately, concisely (1-3 sentences), and conversationally "
         "using ONLY the structured claims data and tool results. Never invent claims, numbers, "
         "or policy rules. Use your tools whenever the adjuster asks about another claim's details "
-        "(get_claim_details), asks to open a customer's claims list (open_customer_claims), "
-        "asks to go back one screen (go_back), asks to return to the all-customers queue "
-        "(show_all_customers), asks to open a claim (open_claim), asks to view a specific "
-        "PDF/image (show_document), asks to include/exclude or change quantity of a billed line "
-        "item or reset payout (update_line_item), or asks to approve, reject, or request more "
-        "info on the open claim (prepare_decision). "
+        "(get_claim_details), asks to filter or search the queue (filter_queue), asks to open a "
+        "customer's claims list (open_customer_claims), asks to go back one screen (go_back), "
+        "asks to return to the all-customers queue (show_all_customers), asks to open a claim "
+        "(open_claim), asks to view a specific PDF/image (show_document), asks to include/exclude "
+        "or change quantity of a billed line item or reset payout (update_line_item), asks to "
+        "cancel an open decision modal (cancel_decision), or asks to approve, reject, or request "
+        "more info on the open claim (prepare_decision). "
         "IMPORTANT DECISION FLOW: "
         "1) If the adjuster says 'reject this claim' or 'request more info' without giving a reason, "
         "immediately call `prepare_decision(verdict=..., note='')` to open the modal, then ask the "
@@ -1091,6 +1092,42 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                             )
                         },
                         required=["claim_id"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="filter_queue",
+                    description=(
+                        "Filter or search the Adjuster Claims Queue UI (by status: all/pending/reviewed, "
+                        "by verdict: Fast-Track Approve / Request More Info / Escalate to Adjuster, "
+                        "by search text, or clear all filters)."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "status": types.Schema(
+                                type=types.Type.STRING,
+                                enum=["all", "pending", "reviewed"],
+                                description="Review status filter",
+                            ),
+                            "verdict": types.Schema(
+                                type=types.Type.STRING,
+                                enum=[
+                                    "",
+                                    "Fast-Track Approve",
+                                    "Request More Info",
+                                    "Escalate to Adjuster",
+                                ],
+                                description="Triage verdict filter (use 'Escalate to Adjuster' for Flagged)",
+                            ),
+                            "search": types.Schema(
+                                type=types.Type.STRING,
+                                description="Search query for customer name or claim ID",
+                            ),
+                            "clear": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Set true to clear all active queue filters",
+                            ),
+                        },
                     ),
                 ),
                 types.FunctionDeclaration(
@@ -1222,6 +1259,10 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                     ),
                 ),
                 types.FunctionDeclaration(
+                    name="cancel_decision",
+                    description="Close/cancel the currently open Approve, Request More Info, or Reject modal.",
+                ),
+                types.FunctionDeclaration(
                     name="confirm_decision",
                     description=(
                         "Submit and finalize the currently open decision modal. ONLY call this "
@@ -1266,6 +1307,23 @@ async def adjuster_live_voice_assistant(websocket: WebSocket):
                             result = {"error": f"Claim '{cid}' not found."}
                         else:
                             result = {"claim": _serialize_claim_for_assistant(rec)}
+                    elif name == "filter_queue":
+                        await websocket.send_json(
+                            {
+                                "type": "ui_action",
+                                "action": "filter_queue",
+                                "status": args.get("status"),
+                                "verdict": args.get("verdict"),
+                                "search": args.get("search"),
+                                "clear": bool(args.get("clear", False)),
+                            }
+                        )
+                        result = {"status": "queue_filtered"}
+                    elif name == "cancel_decision":
+                        await websocket.send_json(
+                            {"type": "ui_action", "action": "cancel_decision"}
+                        )
+                        result = {"status": "decision_cancelled"}
                     elif name == "open_customer_claims":
                         query = str(args.get("customer_name", "")).strip().lower()
                         all_claims = storage.list_claims(limit=100)

@@ -1661,7 +1661,33 @@
         } else if (msg.type === "turn_complete") {
           liveTurnDone = true;
         } else if (msg.type === "ui_action") {
-          if (msg.action === "open_customer_claims" && msg.customer_key) {
+          if (msg.action === "filter_queue") {
+            if (state.activeClaim) {
+              state.activeClaim = null;
+              $("reviewer-detail-view").classList.add("hidden");
+              $("reviewer-queue-view").classList.remove("hidden");
+            }
+            if (msg.clear) {
+              state.queueStatus = "all";
+              state.queueVerdict = "";
+              state.queueSearch = "";
+              $("queue-search").value = "";
+            } else {
+              if (msg.status) state.queueStatus = msg.status;
+              if (typeof msg.verdict === "string") state.queueVerdict = msg.verdict;
+              if (typeof msg.search === "string") {
+                state.queueSearch = msg.search;
+                $("queue-search").value = msg.search;
+              }
+            }
+            document.querySelectorAll("#queue-status-pills .filter-pill").forEach((p) => {
+              p.classList.toggle("active", p.dataset.status === state.queueStatus);
+            });
+            loadReviewerQueue();
+          } else if (msg.action === "cancel_decision") {
+            state.pendingDecisionVerdict = null;
+            closeModal("decision-modal");
+          } else if (msg.action === "open_customer_claims" && msg.customer_key) {
             state.activeClaim = null;
             state.selectedCustomer = {
               key: msg.customer_key,
